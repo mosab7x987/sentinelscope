@@ -1,0 +1,9 @@
+$ python -m sentinelscope https://example.com --i-am-authorized
+Target https://example.com  Score 45/100  Grade D  Findings 7
+[HIGH    ] HSTS missing - strict-transport-security header not present.
+[HIGH    ] Content-Security-Policy missing - content-security-policy header not present.
+[MEDIUM  ] X-Content-Type-Options missing - x-content-type-options header not present.
+[MEDIUM  ] Clickjacking protection missing - x-frame-options header not present.
+[LOW     ] Referrer-Policy missing - referrer-policy header not present.
+[LOW     ] Permissions-Policy missing - permissions-policy header not present.
+[LOW     ] Server banner disclosed - cloudflare
