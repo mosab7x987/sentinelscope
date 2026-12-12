@@ -67,7 +67,7 @@ python -m pytest tests -q
 
 ## Author
 
-**مصعب (Erdam7X) HEX** — independent security researcher
+**Musab (Erdem Seven X Hex)** — independent security researcher
 (Android security, CSRF, prompt injection; HackerOne, Gray Swan, Genbounty).
 
 ## License
