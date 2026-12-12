@@ -1,3 +1,5 @@
+![cover](assets/cover.webp)
+
 ![SentinelScope](assets/banner.svg)
 
 # 🛡️ SentinelScope
