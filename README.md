@@ -67,7 +67,7 @@ python -m pytest tests -q
 
 ## Author
 
-**Mosab Al Ahmed (مصعب الأحمد)** — independent security researcher
+**مصعب (Erdam7X) HEX** — independent security researcher
 (Android security, CSRF, prompt injection; HackerOne, Gray Swan, Genbounty).
 
 ## License
