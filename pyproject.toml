@@ -12,3 +12,10 @@ license = {text = "MIT"}
 
 [project.scripts]
 sentinelscope = "sentinelscope.cli:main"
+
+[tool.setuptools]
+packages = ["sentinelscope"]
+
+[project.urls]
+Homepage = "https://github.com/mosab7x987/sentinelscope"
+Repository = "https://github.com/mosab7x987/sentinelscope"
