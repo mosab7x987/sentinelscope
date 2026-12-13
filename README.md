@@ -16,10 +16,11 @@ in the terminal, JSON, and a shareable HTML page.
 
 - **Security headers** — HSTS, CSP, X-Content-Type-Options, clickjacking
   protection, Referrer-Policy, Permissions-Policy, banner disclosure
-- **Cookies** — Secure, HttpOnly, SameSite attributes
+- **Cookies** — Secure, HttpOnly, SameSite attributes on every Set-Cookie header
 - **CORS** — wildcard origins, especially combined with credentials (critical)
 - **TLS** — protocol version and certificate expiry
-- **Exposed sensitive files** — `.env`, `.git/`, backups, `phpinfo.php`,
+- **Exposed sensitive files** — `.env`, `.git/`, backups, `phpinfo.php`
+  (content-checked, so SPA fallbacks returning HTTP 200 HTML are not flagged),
   `server-status`
 - **Plain HTTP** — flags sites not using HTTPS as critical
 

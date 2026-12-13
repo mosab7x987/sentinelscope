@@ -1,6 +1,6 @@
 """Core checks. Standard library only. Authorized targets only."""
 from __future__ import annotations
-import json, socket, ssl, urllib.request, urllib.error
+import json, re, socket, ssl, urllib.request, urllib.error
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from urllib.parse import urlparse
@@ -11,16 +11,39 @@ class Finding:
 
 SEV_SCORE = {"critical": 25, "high": 15, "medium": 8, "low": 3, "info": 0}
 
+def _normalize_headers(headers):
+    """Lowercase header names; keep every Set-Cookie value as a list."""
+    out = {}
+    items = headers.items() if hasattr(headers, "items") else []
+    for key, value in items:
+        name = key.lower()
+        if name == "set-cookie":
+            if isinstance(value, list):
+                out.setdefault(name, []).extend(value)
+            else:
+                out.setdefault(name, []).append(value)
+        else:
+            out[name] = value
+    # email.message.Message keeps duplicates accessible via get_all.
+    get_all = getattr(headers, "get_all", None)
+    if get_all is not None:
+        cookies = get_all("Set-Cookie") or []
+        if cookies:
+            out["set-cookie"] = list(cookies)
+    return out
+
 def fetch(url, timeout=10):
-    req = urllib.request.Request(url, headers={"User-Agent": "SentinelScope/1.0 (authorized security audit)"})
+    req = urllib.request.Request(url, headers={"User-Agent": "SentinelScope/1.1 (authorized security audit)"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, dict(r.headers), r.read(65536)
+            return r.status, _normalize_headers(r.headers), r.read(65536)
     except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers), e.read(65536)
+        return e.code, _normalize_headers(e.headers), e.read(65536)
 
 def check_headers(headers):
-    h = {k.lower(): v for k, v in headers.items()}; out = []
+    h = _normalize_headers(headers); out = []
+    csp = h.get("content-security-policy", "")
+    has_frame_ancestors = "frame-ancestors" in csp.lower()
     rules = [
         ("strict-transport-security", "HSTS missing", "high", "Add Strict-Transport-Security: max-age=31536000; includeSubDomains"),
         ("content-security-policy", "Content-Security-Policy missing", "high", "Add a restrictive CSP to mitigate XSS and injection."),
@@ -30,6 +53,8 @@ def check_headers(headers):
         ("permissions-policy", "Permissions-Policy missing", "low", "Restrict camera, microphone and geolocation by default."),
     ]
     for name, title, sev, rec in rules:
+        if name == "x-frame-options" and has_frame_ancestors:
+            continue  # CSP frame-ancestors is a valid clickjacking defense
         if name not in h:
             out.append(Finding(f"header-{name}", title, sev, f"{name} header not present.", rec))
     if "server" in h:
@@ -39,19 +64,27 @@ def check_headers(headers):
     return out
 
 def check_cookies(headers):
-    raw = headers.get("Set-Cookie", ""); out = []
-    if raw:
-        low = raw.lower()
+    h = _normalize_headers(headers); out = []
+    raw = h.get("set-cookie", [])
+    cookies = raw if isinstance(raw, list) else [raw]
+    for cookie in cookies:
+        if not cookie:
+            continue
+        parts = cookie.split(";")
+        name = parts[0].split("=", 1)[0].strip() or "cookie"
+        attrs = {part.split("=", 1)[0].strip().lower() for part in parts[1:]}
         for flag, sev in [("secure", "high"), ("httponly", "medium"), ("samesite", "medium")]:
-            if flag not in low:
+            if flag not in attrs:
                 out.append(Finding(f"cookie-{flag}", f"Cookie missing {flag}", sev,
-                                   "A Set-Cookie header lacks this attribute.", f"Set the {flag} attribute on session cookies."))
+                                   f"Cookie '{name}' lacks the {flag} attribute.",
+                                   f"Set the {flag} attribute on session cookies."))
     return out
 
 def check_cors(headers):
-    acao = headers.get("Access-Control-Allow-Origin", "")
+    h = _normalize_headers(headers)
+    acao = h.get("access-control-allow-origin", "")
     if acao.strip() == "*":
-        creds = headers.get("Access-Control-Allow-Credentials", "").lower() == "true"
+        creds = h.get("access-control-allow-credentials", "").lower() == "true"
         sev = "critical" if creds else "medium"
         return [Finding("cors-wildcard", "Wildcard CORS policy", sev,
                         "Access-Control-Allow-Origin: *" + (" with credentials" if creds else ""),
@@ -79,15 +112,37 @@ def check_tls(host, port=443):
     except Exception as e:
         return [Finding("tls-error", "TLS handshake failed", "high", str(e), "Verify certificate chain and TLS configuration.")], {}
 
+def _looks_like_exposed(path, body, headers):
+    """Content check so SPA fallbacks (HTTP 200 HTML) are not false positives."""
+    if not body:
+        return False
+    text = body[:8192].decode("utf-8", "replace")
+    low = text.lower()
+    is_html = low.lstrip().startswith(("<!doctype", "<html"))
+    if path == "/.env":
+        return not is_html and any("=" in line and not line.strip().startswith("#")
+                                   for line in text.splitlines())
+    if path == "/.git/config":
+        return "[core]" in low or "repositoryformatversion" in low
+    if path == "/.git/HEAD":
+        return text.strip().startswith("ref:") or bool(re.fullmatch(r"[0-9a-f]{40}", text.strip()))
+    if path == "/backup.zip":
+        return body[:4] == b"PK\x03\x04"
+    if path == "/phpinfo.php":
+        return "phpinfo" in low or "php version" in low
+    if path == "/server-status":
+        return "server status" in low or "server version" in low
+    return not is_html
+
 def check_paths(base):
     out = []
     for path, sev in [("/.env", "critical"), ("/.git/config", "critical"), ("/.git/HEAD", "high"),
                       ("/backup.zip", "high"), ("/phpinfo.php", "high"), ("/server-status", "medium")]:
         try:
-            status, _, body = fetch(base + path, timeout=6)
-            if status == 200 and len(body) > 0:
+            status, headers, body = fetch(base + path, timeout=6)
+            if status == 200 and _looks_like_exposed(path, body, headers):
                 out.append(Finding(f"exposed{path}", f"Sensitive file exposed: {path}", sev,
-                                   f"{path} returned HTTP 200.", "Block public access and rotate any leaked secrets."))
+                                   f"{path} returned HTTP 200 with matching content.", "Block public access and rotate any leaked secrets."))
         except Exception:
             pass
     return out

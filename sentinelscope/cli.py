@@ -8,11 +8,21 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if not a.i_am_authorized:
         print("Refusing to scan: pass --i-am-authorized to confirm you own or may test this target.", file=sys.stderr); return 2
-    r = scan(a.url)
+    try:
+        r = scan(a.url)
+    except Exception as e:
+        print(f"Error: scan failed: {e}", file=sys.stderr); return 1
     print(f"Target {r['target']}  Score {r['score']}/100  Grade {r['grade']}  Findings {len(r['findings'])}")
     for f in r["findings"]:
         print(f"[{f['severity'].upper():8}] {f['title']} - {f['detail']}")
-    if a.json: open(a.json, "w").write(to_json(r)); print("JSON:", a.json)
-    if a.html: open(a.html, "w").write(to_html(r)); print("HTML:", a.html)
+    try:
+        if a.json:
+            with open(a.json, "w") as fh: fh.write(to_json(r))
+            print("JSON:", a.json)
+        if a.html:
+            with open(a.html, "w") as fh: fh.write(to_html(r))
+            print("HTML:", a.html)
+    except OSError as e:
+        print(f"Error: could not write report: {e}", file=sys.stderr); return 1
     return 0
 if __name__ == "__main__": raise SystemExit(main())
