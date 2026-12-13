@@ -10,7 +10,9 @@
 
 SentinelScope checks the security configuration of a website you own or are
 explicitly authorized to test, then produces a scored report (0–100, grade A–F)
-in the terminal, JSON, and a shareable HTML page.
+in the terminal, JSON, SARIF, and a shareable HTML page. It can scan several
+URLs at once — listed directly or taken from a `sitemap.xml` — and ranks them
+worst-first in a comparison summary.
 
 ## What it checks
 
@@ -43,6 +45,16 @@ in the terminal, JSON, and a shareable HTML page.
   (content-checked, so SPA fallbacks returning HTTP 200 HTML are not flagged),
   `server-status`
 - **Plain HTTP** — flags sites not using HTTPS as critical
+- **Redirect chains** — hops are followed manually and listed; an
+  HTTPS→HTTP downgrade hop is high, a loop or a chain still redirecting
+  after 10 hops is medium, and a chain over 5 hops is low. Redirects to
+  non-HTTP(S) schemes are flagged and never followed.
+- **Cache & compression notes** — informational only (no score impact):
+  no `Cache-Control`, or shared-cacheable caching, on an apparently
+  sensitive response (sets a cookie, or a login/account-like path);
+  `max-age` over a year, or HTML cached over a day; a compressible body
+  of 1 KiB+ sent uncompressed although gzip/deflate was advertised, or
+  compressed without `Vary: Accept-Encoding`.
 
 Every finding includes a severity and a concrete remediation recommendation.
 
@@ -55,7 +67,30 @@ git clone https://github.com/mosab7x987/sentinelscope
 cd sentinelscope
 python -m sentinelscope https://example.com --i-am-authorized
 python -m sentinelscope https://example.com --i-am-authorized --html report.html --json report.json
+# Several URLs at once, with a worst-first comparison summary:
+python -m sentinelscope https://example.com https://example.com/login --i-am-authorized
+# Or take the URL list from a sitemap (a sitemap index is followed one level):
+python -m sentinelscope --sitemap https://example.com/sitemap.xml --i-am-authorized
+# CI gating + SARIF for code-scanning dashboards:
+python -m sentinelscope https://example.com --i-am-authorized --fail-on high --sarif report.sarif
 ```
+
+A batch scans at most `--max-urls` URLs (default 20, hard cap 100);
+duplicates are dropped, extras are skipped and counted in the summary, and
+one URL failing is recorded as an error entry without aborting the rest.
+Sitemap URLs are scanned exactly as listed, including other hosts if the
+sitemap names them — check the list is in your authorized scope first.
+
+`--fail-on <severity>` (`info|low|medium|high|critical`) makes the exit
+code non-zero when any finding is at or above that severity, for CI
+pipelines. Exit codes: `0` scan completed and threshold not met; `1` scan
+or report error, a batch target failed, or the `--fail-on` threshold was
+met; `2` usage error or missing `--i-am-authorized`.
+
+`--sarif FILE` writes a SARIF 2.1.0 log: one rule per finding type, one
+result per finding located at the scanned URL, severities mapped to
+`error`/`warning`/`note`, and failed batch targets as tool execution
+notifications.
 
 The `--i-am-authorized` flag is required: only scan systems you own or have
 written permission to test.
@@ -66,26 +101,35 @@ paths, and one TLS handshake for HTTPS targets (skip with `--no-tls`).
 
 ## Sample output
 
+Captured against a local demo server that redirects `/old` to a login page
+with strong security headers but no `Cache-Control` and no compression
+(full capture in `examples/sample-output.txt`):
+
 ```text
-$ python -m sentinelscope https://example.com --i-am-authorized
-Target https://example.com  Score 36/100  Grade F  Findings 10
-[HIGH    ] HSTS missing - strict-transport-security header not present.
-[HIGH    ] Content-Security-Policy missing - content-security-policy header not present.
-[MEDIUM  ] X-Content-Type-Options missing - x-content-type-options header not present.
-[MEDIUM  ] Clickjacking protection missing - x-frame-options header not present.
-[LOW     ] Referrer-Policy missing - referrer-policy header not present.
-[LOW     ] Permissions-Policy missing - permissions-policy header not present.
-[LOW     ] Server banner disclosed - cloudflare
-[LOW     ] COOP missing - cross-origin-opener-policy header not present; cross-origin isolation is not declared.
-[LOW     ] COEP missing - cross-origin-embedder-policy header not present; cross-origin isolation is not declared.
-[LOW     ] CORP missing - cross-origin-resource-policy header not present; cross-origin isolation is not declared.
+$ python -m sentinelscope http://127.0.0.1:8765/old --i-am-authorized --no-cors-probe
+Target http://127.0.0.1:8765/old  Score 72/100  Grade C  Findings 4
+  Redirect 301: http://127.0.0.1:8765/old -> http://127.0.0.1:8765/login
+[LOW     ] Server banner disclosed - BaseHTTP/0.6 Python/3.12.3
+[INFO    ] No Cache-Control on an apparently sensitive response - Response sets a cookie or is on a login/account-like path, but sends no Cache-Control; shared caches and browsers fall back to heuristics.
+[INFO    ] Compressible response sent uncompressed - text/html body of 1362 bytes with no Content-Encoding, although the request advertised gzip/deflate.
+[CRITICAL] Site served over plain HTTP - http://127.0.0.1:8765/login
 ```
 
 ## Limits (read before trusting a grade)
 
-- **One page, one response.** Only the fetched URL's headers and the first
-  256 KiB of its HTML are graded; other pages, redirects' intermediate hops,
-  and authenticated views are not seen.
+- **One page per URL, one response.** Only the final response's headers and
+  the first 256 KiB of its HTML are graded; intermediate redirect hops are
+  listed and checked for downgrade/loop/length, but their headers are not
+  graded, and authenticated views are not seen. A batch is capped
+  (`--max-urls`, hard cap 100) and a sitemap index is followed only one
+  level (at most 5 child sitemaps), so a large site is sampled, not covered.
+- **Cache/compression notes are heuristics.** "Apparently sensitive" means a
+  cookie-setting response or a login/account-like path, not proof of private
+  data; they are `info` prompts to review and never affect the score.
+  Compression is judged on the response to SentinelScope's own request
+  (which advertises gzip/deflate; Brotli-only setups may be misjudged).
+- **SARIF locations are URLs, not source lines.** Results point at the
+  scanned page; there is no file/line region for code-scanning UIs to show.
 - **Static HTML only.** Mixed-content and SRI checks parse the served markup;
   resources injected by JavaScript at runtime are invisible to them. SRI is
   checked for presence and hash format, not recomputed against the file.
@@ -106,13 +150,12 @@ Target https://example.com  Score 36/100  Grade F  Findings 10
 - [ ] DNS checks: SPF, DKIM, DMARC
 - [ ] security.txt validation
 - [ ] Subdomain takeover fingerprints
-- [ ] SARIF output for CI pipelines
 - [ ] Arabic report template
 
 ## Tests
 
-26 tests, standard library only; they run offline (one uses a temporary
-localhost server):
+40 tests, standard library only; they run offline (several use temporary
+localhost servers):
 
 ```bash
 python -m pytest tests -q

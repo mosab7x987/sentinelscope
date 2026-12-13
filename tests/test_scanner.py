@@ -245,6 +245,433 @@ def test_scan_local_server_cors_reflection_and_flags():
     finally:
         server.shutdown(); server.server_close()
 
-def test_version_is_1_2_0():
+def test_version_is_1_3_0():
     import sentinelscope
-    assert sentinelscope.__version__ == "1.2.0"
+    assert sentinelscope.__version__ == "1.3.0"
+
+# --- v1.3.0: batch/sitemap, redirect chains, cache/compression,
+# --- --fail-on, SARIF ---
+
+def _local_server(handler):
+    import threading
+    from http.server import ThreadingHTTPServer
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+def test_evaluate_redirects_downgrade_loop_long_and_clean():
+    from sentinelscope.scanner import evaluate_redirects
+    assert evaluate_redirects([]) == []
+    upgrade = [{"url": "http://example.com/", "status": 301,
+                "location": "https://example.com/"}]
+    assert evaluate_redirects(upgrade) == []
+    down = [{"url": "https://example.com/", "status": 302,
+             "location": "http://example.com/landing"}]
+    f = evaluate_redirects(down)
+    assert _ids(f) == ["redirect-https-downgrade"] and f[0].severity == "high"
+    loop = [{"url": "https://example.com/a", "status": 302, "location": "/b"},
+            {"url": "https://example.com/b", "status": 302, "location": "/a"}]
+    assert "redirect-loop" in _ids(evaluate_redirects(loop))
+    long_chain = [{"url": f"https://example.com/{i}", "status": 302,
+                   "location": f"https://example.com/{i + 1}"} for i in range(7)]
+    f = evaluate_redirects(long_chain)
+    assert _ids(f) == ["redirect-long-chain"] and f[0].severity == "low"
+    endless = [{"url": f"https://example.com/{i}", "status": 302,
+                "location": f"https://example.com/{i + 1}"} for i in range(10)]
+    assert _ids(evaluate_redirects(endless)) == ["redirect-too-many"]
+    foreign = [{"url": "https://example.com/", "status": 302,
+                "location": "file:///etc/passwd"}]
+    assert "redirect-non-http" in _ids(evaluate_redirects(foreign))
+
+def test_scan_follows_and_reports_redirect_chain_and_loop():
+    from http.server import BaseHTTPRequestHandler
+    from sentinelscope.scanner import scan
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            routes = {"/old": "/mid", "/mid": "/", "/loop-a": "/loop-b",
+                      "/loop-b": "/loop-a"}
+            if self.path in routes:
+                self.send_response(301)
+                self.send_header("Location", routes[self.path])
+                self.end_headers(); return
+            body = b"<html><body>ok</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+    server, base = _local_server(Handler)
+    try:
+        r = scan(base + "/old", tls=False, cors_probe=False)
+        assert [h["status"] for h in r["redirects"]] == [301, 301]
+        assert r["final_url"] == base + "/"
+        assert "redirect-loop" not in [f["id"] for f in r["findings"]]
+        r = scan(base + "/loop-a", tls=False, cors_probe=False)
+        assert "redirect-loop" in [f["id"] for f in r["findings"]]
+    finally:
+        server.shutdown(); server.server_close()
+
+def test_cache_compression_notes_are_info_only():
+    from sentinelscope.scanner import check_cache_compression
+    # Sensitive (cookie) without Cache-Control.
+    f = check_cache_compression({"Set-Cookie": "sid=1", "Content-Type": "text/html"},
+                                "https://example.com/", 100)
+    assert _ids(f) == ["cache-control-missing-sensitive"]
+    # Sensitive path, shared-cacheable.
+    f = check_cache_compression({"Cache-Control": "public, max-age=3600"},
+                                "https://example.com/account", 100)
+    assert _ids(f) == ["cache-sensitive-cacheable"]
+    # Properly protected sensitive response: silent.
+    assert check_cache_compression({"Cache-Control": "no-store", "Set-Cookie": "sid=1"},
+                                   "https://example.com/login", 100) == []
+    # Ordinary page without Cache-Control is not nagged.
+    assert check_cache_compression({"Content-Type": "text/html"},
+                                   "https://example.com/about", 100) == []
+    # Excessive lifetime and long-lived HTML.
+    f = check_cache_compression({"Cache-Control": "max-age=99999999"},
+                                "https://example.com/app.js", 100)
+    assert _ids(f) == ["cache-max-age-excessive"]
+    f = check_cache_compression({"Cache-Control": "max-age=604800",
+                                 "Content-Type": "text/html"},
+                                "https://example.com/", 100)
+    assert _ids(f) == ["cache-html-long-lived"]
+    # Compression: missing on a large text body, fine when present,
+    # small/binary bodies ignored, missing Vary noted.
+    f = check_cache_compression({"Content-Type": "text/html"},
+                                "https://example.com/", 5000)
+    assert _ids(f) == ["compression-missing"]
+    assert check_cache_compression(
+        {"Content-Type": "text/html", "Content-Encoding": "gzip",
+         "Vary": "Accept-Encoding"}, "https://example.com/", 5000) == []
+    f = check_cache_compression(
+        {"Content-Type": "text/html", "Content-Encoding": "gzip"},
+        "https://example.com/", 5000)
+    assert _ids(f) == ["compression-no-vary"]
+    assert check_cache_compression({"Content-Type": "image/png"},
+                                   "https://example.com/x.png", 5000) == []
+    assert check_cache_compression({"Content-Type": "text/html"},
+                                   "https://example.com/", 500) == []
+    assert all(x.severity == "info" for x in
+               check_cache_compression({"Set-Cookie": "s=1",
+                                        "Content-Type": "text/html"},
+                                       "https://example.com/login", 5000))
+
+def test_fetch_decompresses_gzip_body():
+    import gzip as gz
+    from http.server import BaseHTTPRequestHandler
+    from sentinelscope.scanner import fetch
+    page = b"<html><body>" + b"x" * 2000 + b"</body></html>"
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            body = gz.compress(page)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+    server, base = _local_server(Handler)
+    try:
+        status, headers, body = fetch(base + "/")
+        assert status == 200 and body == page
+    finally:
+        server.shutdown(); server.server_close()
+
+def test_parse_sitemap_urlset_index_and_gzip():
+    import gzip as gz
+    from sentinelscope.scanner import parse_sitemap
+    urlset = (b'<?xml version="1.0"?><urlset '
+              b'xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+              b"<url><loc>https://example.com/a</loc></url>"
+              b"<url><loc>https://example.com/b</loc></url>"
+              b"<url><loc>ftp://example.com/c</loc></url></urlset>")
+    assert parse_sitemap(urlset) == ["https://example.com/a", "https://example.com/b"]
+    assert parse_sitemap(gz.compress(urlset)) == parse_sitemap(urlset)
+    assert parse_sitemap(b"not xml") == []
+
+def test_scan_many_comparison_error_isolation_and_limit():
+    from http.server import BaseHTTPRequestHandler
+    from sentinelscope.scanner import scan_many
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            body = b"<html><body>ok</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            if self.path == "/good":
+                for name, value in [
+                        ("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload"),
+                        ("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'self'"),
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("X-Frame-Options", "DENY"),
+                        ("Referrer-Policy", "strict-origin-when-cross-origin"),
+                        ("Permissions-Policy", "camera=()"),
+                        ("Cross-Origin-Opener-Policy", "same-origin"),
+                        ("Cross-Origin-Embedder-Policy", "require-corp"),
+                        ("Cross-Origin-Resource-Policy", "same-origin"),
+                        ("Cache-Control", "no-cache")]:
+                    self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+    server, base = _local_server(Handler)
+    try:
+        # Port 1 on loopback refuses immediately: the batch must survive it.
+        batch = scan_many([base + "/good", "http://127.0.0.1:1/", base + "/bad",
+                           base + "/good"],
+                          tls=False, cors_probe=False)
+        s = batch["summary"]
+        assert s["total"] == 3 and s["scanned"] == 2 and s["errors"] == 1
+        assert s["ranking"][0]["target"] == base + "/bad"   # worst first
+        assert s["ranking"][-1]["error"]                      # errors last
+        assert s["best"]["target"] == base + "/good"
+        assert s["worst"]["target"] == base + "/bad"
+        assert s["severity_totals"]["critical"] == 2          # no-https x2
+        limited = scan_many([base + "/a", base + "/b", base + "/c"],
+                            max_urls=2, tls=False, cors_probe=False)
+        assert limited["summary"]["total"] == 2
+        assert limited["summary"]["truncated"] == 1
+        assert limited["summary"]["limit"] == 2
+    finally:
+        server.shutdown(); server.server_close()
+
+def test_sitemap_index_followed_one_level_via_local_server():
+    from http.server import BaseHTTPRequestHandler
+    from sentinelscope.scanner import fetch_sitemap
+    holder = {}
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            base = holder["base"]
+            pages = {
+                "/sitemap.xml": (
+                    '<?xml version="1.0"?><sitemapindex '
+                    'xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                    f"<sitemap><loc>{base}/pages.xml</loc></sitemap>"
+                    f"<sitemap><loc>{base}/broken.xml</loc></sitemap>"
+                    "</sitemapindex>"),
+                "/pages.xml": (
+                    '<?xml version="1.0"?><urlset '
+                    'xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                    f"<url><loc>{base}/one</loc></url>"
+                    f"<url><loc>{base}/two</loc></url></urlset>"),
+                "/broken.xml": "not xml at all",
+            }
+            body = pages.get(self.path, "").encode()
+            self.send_response(200 if body else 404)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+    server, base = _local_server(Handler)
+    holder["base"] = base
+    try:
+        assert fetch_sitemap(base + "/sitemap.xml") == [base + "/one", base + "/two"]
+        assert fetch_sitemap(base + "/pages.xml", limit=1) == [base + "/one"]
+    finally:
+        server.shutdown(); server.server_close()
+
+def test_severity_at_least_thresholds():
+    from sentinelscope.scanner import severity_at_least, Finding
+    findings = [{"severity": "low"}, {"severity": "info"}]
+    assert severity_at_least(findings, "info")
+    assert severity_at_least(findings, "low")
+    assert not severity_at_least(findings, "medium")
+    assert severity_at_least([Finding("x", "t", "critical", "d", "r")], "high")
+    assert not severity_at_least([], "info")
+    try:
+        severity_at_least(findings, "bogus")
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+
+def _sarif_fixture():
+    return {"target": "https://example.com/", "final_url": "https://example.com/",
+            "score": 50, "grade": "D", "findings": [
+                {"id": "cors-wildcard", "title": "Wildcard CORS policy",
+                 "severity": "medium", "detail": "Access-Control-Allow-Origin: *",
+                 "recommendation": "Allow only trusted origins."},
+                {"id": "cors-wildcard", "title": "Wildcard CORS policy",
+                 "severity": "critical", "detail": "Access-Control-Allow-Origin: * with credentials",
+                 "recommendation": "Allow only trusted origins."},
+                {"id": "hsts-no-preload", "title": "HSTS preload not requested",
+                 "severity": "info", "detail": "absent", "recommendation": "Consider preload."}]}
+
+def test_sarif_structure_levels_and_rule_dedup():
+    import json
+    from sentinelscope.report import to_sarif
+    doc = json.loads(to_sarif(_sarif_fixture()))
+    assert doc["version"] == "2.1.0"
+    assert doc["$schema"].endswith("sarif-2.1.0.json")
+    run = doc["runs"][0]
+    driver = run["tool"]["driver"]
+    assert driver["name"] == "SentinelScope" and driver["version"] == "1.3.0"
+    rules = {r["id"]: r for r in driver["rules"]}
+    assert set(rules) == {"cors-wildcard", "hsts-no-preload"}  # deduplicated
+    # Highest severity seen wins for the rule default level.
+    assert rules["cors-wildcard"]["defaultConfiguration"]["level"] == "error"
+    assert rules["cors-wildcard"]["properties"]["severity"] == "critical"
+    assert rules["hsts-no-preload"]["defaultConfiguration"]["level"] == "note"
+    assert all(r["shortDescription"]["text"] for r in rules.values())
+    results = run["results"]
+    assert len(results) == 3
+    assert [r["level"] for r in results] == ["warning", "error", "note"]
+    for result in results:
+        assert result["ruleId"] in rules
+        assert result["message"]["text"]
+        uri = result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        assert uri == "https://example.com/"
+        assert result["partialFingerprints"]["sentinelscope/v1"]
+    assert run["invocations"][0]["executionSuccessful"] is True
+
+def test_sarif_batch_reports_errors_as_notifications():
+    import json
+    from sentinelscope.report import to_sarif
+    batch = {"results": [_sarif_fixture(),
+                         {"target": "http://127.0.0.1:1/", "error": "refused",
+                          "score": None, "grade": None, "findings": []}],
+             "summary": {}}
+    doc = json.loads(to_sarif(batch))
+    run = doc["runs"][0]
+    assert len(run["results"]) == 3
+    invocation = run["invocations"][0]
+    assert invocation["executionSuccessful"] is False
+    notes = invocation["toolExecutionNotifications"]
+    assert len(notes) == 1 and notes[0]["level"] == "error"
+    assert "127.0.0.1" in notes[0]["message"]["text"]
+
+def test_html_report_batch_comparison_and_escaping():
+    from sentinelscope.report import to_html
+    batch = {"results": [
+                 {**_sarif_fixture(), "scanned_at": "2026-12-13", "redirects": [
+                     {"url": "http://example.com/", "status": 301,
+                      "location": "https://example.com/"}]},
+                 {"target": "http://127.0.0.1:1/", "error": "<script>x</script>",
+                  "score": None, "grade": None, "findings": []}],
+             "summary": {"scanned": 1, "errors": 1, "average_score": 50.0,
+                         "truncated": 2, "limit": 20,
+                         "ranking": [
+                             {"target": "https://example.com/", "score": 50,
+                              "grade": "D", "findings": 3, "error": None},
+                             {"target": "http://127.0.0.1:1/", "score": None,
+                              "grade": None, "findings": 0, "error": "refused"}]}}
+    page = to_html(batch)
+    assert "Comparison (worst first)" in page
+    assert "Redirect chain" in page
+    assert "2 URL(s) skipped" in page
+    assert "<script>x</script>" not in page  # error text is escaped
+
+def test_cli_fail_on_sarif_and_batch_exit_codes():
+    import io, json, os, tempfile
+    from contextlib import redirect_stdout, redirect_stderr
+    from http.server import BaseHTTPRequestHandler
+    from sentinelscope.cli import main
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            body = b"<html><body>ok</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+    server, base = _local_server(Handler)
+    try:
+        def run(argv):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return main(argv)
+        url = base + "/"
+        # Plain HTTP + missing headers => critical/high findings exist.
+        assert run([url, "--i-am-authorized", "--no-cors-probe"]) == 0
+        assert run([url, "--i-am-authorized", "--no-cors-probe",
+                    "--fail-on", "critical"]) == 1
+        assert run([url, "--i-am-authorized", "--no-cors-probe",
+                    "--fail-on", "info"]) == 1
+        # Batch with one dead target: comparison printed, exit 1, other kept.
+        assert run([url, "http://127.0.0.1:1/", "--i-am-authorized",
+                    "--no-cors-probe"]) == 1
+        assert run([url, base + "/other", "--i-am-authorized",
+                    "--no-cors-probe"]) == 0
+        # SARIF file written and parseable.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "out.sarif")
+            assert run([url, "--i-am-authorized", "--no-cors-probe",
+                        "--sarif", path]) == 0
+            with open(path) as fh:
+                assert json.load(fh)["version"] == "2.1.0"
+        # Usage errors: bad severity / out-of-range limit exit via argparse (2).
+        for argv in ([url, "--i-am-authorized", "--fail-on", "bogus"],
+                     [url, "--i-am-authorized", "--max-urls", "0"],
+                     [url, "--i-am-authorized", "--max-urls", "101"],
+                     ["--i-am-authorized"]):
+            try:
+                run(argv)
+                raise AssertionError(f"expected SystemExit for {argv}")
+            except SystemExit as e:
+                assert e.code == 2
+        # Missing authorization still refuses.
+        assert run([url]) == 2
+    finally:
+        server.shutdown(); server.server_close()
+
+def test_cli_sitemap_only_invocation():
+    import io
+    from contextlib import redirect_stdout, redirect_stderr
+    from http.server import BaseHTTPRequestHandler
+    from sentinelscope.cli import main
+    holder = {}
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            if self.path == "/sitemap.xml":
+                body = ('<?xml version="1.0"?><urlset '
+                        'xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                        f"<url><loc>{holder['base']}/a</loc></url>"
+                        f"<url><loc>{holder['base']}/b</loc></url></urlset>").encode()
+                ctype = "application/xml"
+            else:
+                body, ctype = b"<html><body>ok</body></html>", "text/html"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+    server, base = _local_server(Handler)
+    holder["base"] = base
+    try:
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = main(["--sitemap", base + "/sitemap.xml",
+                         "--i-am-authorized", "--no-cors-probe"])
+        assert code == 0
+        text = out.getvalue()
+        assert "Sitemap" in text and "Comparison (worst first)" in text
+        assert base + "/a" in text and base + "/b" in text
+    finally:
+        server.shutdown(); server.server_close()
+
+def test_cli_fail_on_not_met_returns_zero():
+    import io
+    from contextlib import redirect_stdout, redirect_stderr
+    import sentinelscope.cli as cli
+    clean = {"target": "https://example.com/", "final_url": "https://example.com/",
+             "redirects": [], "score": 100, "grade": "A",
+             "findings": [{"id": "hsts-no-preload", "title": "t", "severity": "info",
+                           "detail": "d", "recommendation": "r"}]}
+    original = cli.scan
+    cli.scan = lambda url, **kw: clean
+    try:
+        def run(argv):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return cli.main(argv)
+        assert run(["https://example.com/", "--i-am-authorized",
+                    "--fail-on", "low"]) == 0       # only an info finding
+        assert run(["https://example.com/", "--i-am-authorized",
+                    "--fail-on", "info"]) == 1      # info threshold met
+        assert run(["https://example.com/", "--i-am-authorized"]) == 0
+    finally:
+        cli.scan = original

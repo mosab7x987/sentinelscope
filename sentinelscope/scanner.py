@@ -1,6 +1,7 @@
 """Core checks. Standard library only. Authorized targets only."""
 from __future__ import annotations
-import json, re, socket, ssl, urllib.request, urllib.error
+import gzip, json, re, socket, ssl, urllib.request, urllib.error, zlib
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -36,15 +37,103 @@ def _normalize_headers(headers):
             out["set-cookie"] = list(cookies)
     return out
 
-def fetch(url, timeout=10, extra_headers=None, max_bytes=65536):
-    headers = {"User-Agent": "SentinelScope/1.2 (authorized security audit)"}
+MAX_REDIRECTS = 10       # hard stop while following a chain
+LONG_CHAIN = 5           # more hops than this is reported (low)
+_REDIRECT_CODES = {301, 302, 303, 307, 308}
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # surface the 3xx response instead of following it
+
+def _decompress(body, headers, cap):
+    """Decode a gzip/deflate body (the only encodings we advertise), capped
+    so a small compressed payload cannot expand without bound. A truncated
+    stream yields whatever decoded before the cut."""
+    encoding = (headers.get("content-encoding") or "").strip().lower()
+    if not body or encoding in ("", "identity"):
+        return body
+    try:
+        if encoding in ("gzip", "x-gzip"):
+            return zlib.decompressobj(31).decompress(body, cap)
+        if encoding == "deflate":
+            try:
+                return zlib.decompressobj().decompress(body, cap)
+            except zlib.error:
+                return zlib.decompressobj(-15).decompress(body, cap)
+    except zlib.error:
+        return body
+    return body  # e.g. br: not advertised, left as-is (HTML checks see noise)
+
+def _request_once(url, timeout, extra_headers, max_bytes):
+    headers = {"User-Agent": "SentinelScope/1.3 (authorized security audit)",
+               "Accept-Encoding": "gzip, deflate"}
     headers.update(extra_headers or {})
     req = urllib.request.Request(url, headers=headers)
+    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, _normalize_headers(r.headers), r.read(max_bytes)
+        with opener.open(req, timeout=timeout) as r:
+            status, raw_headers, body = r.status, r.headers, r.read(max_bytes)
     except urllib.error.HTTPError as e:
-        return e.code, _normalize_headers(e.headers), e.read(max_bytes)
+        status, raw_headers, body = e.code, e.headers, e.read(max_bytes)
+    normalized = _normalize_headers(raw_headers)
+    return status, normalized, _decompress(body, normalized, max(max_bytes, 262144))
+
+def fetch_with_redirects(url, timeout=10, extra_headers=None, max_bytes=65536):
+    """GET following redirects manually so the chain can be reported.
+    Returns (status, headers, body, chain, final_url); chain is a list of
+    {"url", "status", "location"} hops. Stops at MAX_REDIRECTS hops, on a
+    loop, or before a non-http(s) Location (never fetched)."""
+    chain, visited, current = [], [url], url
+    while True:
+        status, headers, body = _request_once(current, timeout, extra_headers, max_bytes)
+        location = headers.get("location")
+        if status not in _REDIRECT_CODES or not location:
+            return status, headers, body, chain, current
+        nxt = urljoin(current, location.strip())
+        chain.append({"url": current, "status": status, "location": nxt})
+        if (len(chain) >= MAX_REDIRECTS or nxt in visited
+                or urlparse(nxt).scheme not in ("http", "https")):
+            return status, headers, body, chain, current
+        visited.append(nxt); current = nxt
+
+def fetch(url, timeout=10, extra_headers=None, max_bytes=65536):
+    status, headers, body, _chain, _final = fetch_with_redirects(
+        url, timeout=timeout, extra_headers=extra_headers, max_bytes=max_bytes)
+    return status, headers, body
+
+def evaluate_redirects(chain):
+    """Grade a redirect chain (pure, offline-testable). Each hop is a dict
+    with url/status/location; relative locations are resolved."""
+    out = []
+    if not chain:
+        return out
+    hops = [(h["url"], urljoin(h["url"], h["location"])) for h in chain]
+    downgrades = [f"{src} -> {dst}" for src, dst in hops
+                  if urlparse(src).scheme == "https" and urlparse(dst).scheme == "http"]
+    if downgrades:
+        out.append(Finding("redirect-https-downgrade", "Redirect downgrades HTTPS to HTTP", "high",
+                           "; ".join(downgrades),
+                           "Redirect only to HTTPS URLs; an HTTP hop exposes the request to interception and tampering."))
+    foreign = [dst for _src, dst in hops if urlparse(dst).scheme not in ("http", "https")]
+    if foreign:
+        out.append(Finding("redirect-non-http", "Redirect to a non-HTTP(S) URL", "medium",
+                           "; ".join(foreign),
+                           "Redirect only to http(s) URLs; other schemes behave unpredictably in clients."))
+    sequence = [hops[0][0]] + [dst for _src, dst in hops]
+    if len(set(sequence)) != len(sequence):
+        repeated = next(u for u in sequence if sequence.count(u) > 1)
+        out.append(Finding("redirect-loop", "Redirect loop", "medium",
+                           f"The chain revisits {repeated}; clients abort with a too-many-redirects error.",
+                           "Break the loop so the chain ends at a 200 response."))
+    elif len(chain) >= MAX_REDIRECTS:
+        out.append(Finding("redirect-too-many", "Too many redirects", "medium",
+                           f"Chain still redirecting after {MAX_REDIRECTS} hops; following stopped there.",
+                           "Shorten the chain to at most a couple of hops."))
+    elif len(chain) > LONG_CHAIN:
+        out.append(Finding("redirect-long-chain", "Long redirect chain", "low",
+                           f"{len(chain)} redirect hops before the final response.",
+                           "Collapse the chain; each hop adds latency and another place to misconfigure."))
+    return out
 
 def check_headers(headers):
     """Presence of the core headers. Values are graded by check_csp(),
@@ -478,16 +567,189 @@ def check_paths(base):
             pass
     return out
 
+_SENSITIVE_PATH = re.compile(
+    r"(?:^|/)(?:login|sign-?in|account|admin|dashboard|profile|settings|"
+    r"checkout|payment|billing|private|auth|session)(?:/|$|\.)", re.I)
+_COMPRESSIBLE = ("text/", "application/json", "application/javascript",
+                 "application/xml", "image/svg+xml")
+
+def _cache_directives(value):
+    directives = {}
+    for part in (value or "").split(","):
+        name, _, arg = part.strip().lower().partition("=")
+        if name:
+            directives[name] = arg.strip().strip('"')
+    return directives
+
+def check_cache_compression(headers, url="", body_len=0):
+    """Informational notes only (severity info, no score impact): caching
+    of apparently sensitive responses, excessive cache lifetimes, and
+    uncompressed compressible bodies. "Sensitive" is a heuristic — a
+    Set-Cookie response or a login/account-like path — not proof the page
+    holds private data, so these are prompts to review, not findings of
+    exposure. Compression is judged on the response to our own request,
+    which advertises gzip/deflate."""
+    h = _normalize_headers(headers); out = []
+    directives = _cache_directives(h.get("cache-control"))
+    sensitive = bool(h.get("set-cookie")) or bool(_SENSITIVE_PATH.search(urlparse(url).path))
+    if sensitive and not directives:
+        out.append(Finding("cache-control-missing-sensitive",
+                           "No Cache-Control on an apparently sensitive response", "info",
+                           "Response sets a cookie or is on a login/account-like path, "
+                           "but sends no Cache-Control; shared caches and browsers fall back to heuristics.",
+                           "Send Cache-Control: no-store (or private, no-cache) on authenticated/sensitive responses."))
+    elif sensitive and not ({"no-store", "private", "no-cache"} & directives.keys()):
+        max_age = directives.get("max-age", "")
+        if "public" in directives or "s-maxage" in directives or (max_age.isdigit() and int(max_age) > 0):
+            out.append(Finding("cache-sensitive-cacheable",
+                               "Apparently sensitive response is shared-cacheable", "info",
+                               f"Cache-Control: {h.get('cache-control')} allows shared caches to store a "
+                               "cookie-setting or login/account-like response.",
+                               "Use Cache-Control: no-store or private for sensitive responses."))
+    max_age = directives.get("max-age", "")
+    if max_age.isdigit() and int(max_age) > 31536000:
+        out.append(Finding("cache-max-age-excessive", "Cache-Control max-age over one year", "info",
+                           f"max-age={max_age} ({int(max_age) // 86400} days); stale or wrong content "
+                           "can be served for that long and is hard to recall.",
+                           "Cap max-age at 31536000 and use immutable only for fingerprinted assets."))
+    elif (max_age.isdigit() and int(max_age) > 86400
+          and "text/html" in h.get("content-type", "").lower()):
+        out.append(Finding("cache-html-long-lived", "HTML cached for over a day", "info",
+                           f"HTML response with max-age={max_age}; visitors may keep seeing a stale page.",
+                           "Keep HTML max-age short (or no-cache) and cache fingerprinted assets instead."))
+    content_type = h.get("content-type", "").lower()
+    encoding = (h.get("content-encoding") or "").strip().lower()
+    if body_len >= 1024 and content_type.startswith(_COMPRESSIBLE):
+        if encoding in ("", "identity"):
+            out.append(Finding("compression-missing", "Compressible response sent uncompressed", "info",
+                               f"{content_type.split(';')[0]} body of {body_len} bytes with no Content-Encoding, "
+                               "although the request advertised gzip/deflate.",
+                               "Enable gzip or Brotli for text responses."))
+        elif "accept-encoding" not in h.get("vary", "").lower():
+            out.append(Finding("compression-no-vary", "Compressed response lacks Vary: Accept-Encoding", "info",
+                               "Without it a shared cache may serve the compressed variant to clients that cannot decode it.",
+                               "Add Vary: Accept-Encoding to compressed responses."))
+    return out
+
+MAX_URLS_DEFAULT = 20
+MAX_URLS_HARD = 100       # a batch never scans more than this, whatever is asked
+MAX_CHILD_SITEMAPS = 5    # sitemap-index children followed
+
+def parse_sitemap(data):
+    """Extract <loc> URLs from sitemap XML (urlset or sitemapindex),
+    namespace-agnostic. Returns [] for unparseable input. Gzipped input
+    is accepted."""
+    if data[:2] == b"\x1f\x8b":
+        try:
+            data = gzip.decompress(data)
+        except (OSError, EOFError):
+            return []
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return []
+    locs = []
+    for element in root.iter():
+        if element.tag.rsplit("}", 1)[-1] == "loc" and element.text:
+            loc = element.text.strip()
+            if loc.startswith(("http://", "https://")):
+                locs.append(loc)
+    return locs
+
+def fetch_sitemap(url, limit=MAX_URLS_DEFAULT, timeout=10):
+    """Fetch a sitemap and return up to `limit` page URLs. A sitemap index
+    is followed one level (at most MAX_CHILD_SITEMAPS children). URLs are
+    returned as listed, including other hosts — the caller is responsible
+    for only scanning what they are authorized to test."""
+    _status, _headers, body = fetch(url, timeout=timeout, max_bytes=2097152)
+    raw = body
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)
+        except (OSError, EOFError):
+            return []
+    try:
+        root_tag = ET.fromstring(raw).tag.rsplit("}", 1)[-1]
+    except ET.ParseError:
+        return []
+    if root_tag != "sitemapindex":
+        return parse_sitemap(body)[:limit]
+    pages = []
+    for child in parse_sitemap(body)[:MAX_CHILD_SITEMAPS]:
+        try:
+            _s, _h, child_body = fetch(child, timeout=timeout, max_bytes=2097152)
+            pages += parse_sitemap(child_body)
+        except Exception:
+            continue  # one broken child sitemap must not sink the rest
+        if len(pages) >= limit:
+            break
+    return pages[:limit]
+
+SEVERITY_ORDER = ["info", "low", "medium", "high", "critical"]
+
+def severity_at_least(findings, threshold):
+    """True if any finding (dicts or Finding objects) is at or above the
+    threshold severity. Used for --fail-on CI gating."""
+    if threshold not in SEVERITY_ORDER:
+        raise ValueError(f"unknown severity: {threshold!r}")
+    floor = SEVERITY_ORDER.index(threshold)
+    return any(SEVERITY_ORDER.index(f["severity"] if isinstance(f, dict) else f.severity) >= floor
+               for f in findings)
+
+def scan_many(urls, max_urls=MAX_URLS_DEFAULT, tls=True, cors_probe=True):
+    """Scan several URLs in order. Duplicates are dropped, at most
+    max_urls (clamped to MAX_URLS_HARD) are scanned and the rest counted
+    as truncated, and one URL failing is recorded as an error entry
+    instead of aborting the batch. Returns per-target results plus a
+    comparison summary ranked worst-score first (errors last)."""
+    if max_urls < 1:
+        raise ValueError("max_urls must be at least 1")
+    limit = min(max_urls, MAX_URLS_HARD)
+    unique = list(dict.fromkeys(urls))
+    selected, truncated = unique[:limit], len(unique) - min(len(unique), limit)
+    results = []
+    for url in selected:
+        try:
+            results.append(scan(url, tls=tls, cors_probe=cors_probe))
+        except Exception as e:
+            results.append({"target": url, "error": str(e), "score": None,
+                            "grade": None, "findings": []})
+    ok = [r for r in results if "error" not in r]
+    ranking = sorted(ok, key=lambda r: (r["score"], r["target"]))
+    ranking += [r for r in results if "error" in r]
+    severity_totals = {sev: sum(r["severity_counts"][sev] for r in ok)
+                       for sev in SEVERITY_ORDER}
+    summary = {
+        "total": len(results), "scanned": len(ok),
+        "errors": len(results) - len(ok), "truncated": truncated,
+        "limit": limit,
+        "average_score": round(sum(r["score"] for r in ok) / len(ok), 1) if ok else None,
+        "best": None,  # filled below
+        "worst": ({"target": ranking[0]["target"], "score": ranking[0]["score"]}
+                  if ok else None),
+        "severity_totals": severity_totals,
+        "ranking": [{"target": r["target"], "score": r["score"], "grade": r["grade"],
+                     "findings": len(r["findings"]),
+                     "error": r.get("error")} for r in ranking],
+    }
+    if ok:
+        best = max(ok, key=lambda r: r["score"])
+        summary["best"] = {"target": best["target"], "score": best["score"]}
+    return {"results": results, "summary": summary,
+            "scanned_at": datetime.now(timezone.utc).isoformat()}
+
 def scan(url, tls=True, cors_probe=True):
     """Scan one page. tls=False skips the TLS handshake check;
     cors_probe=False skips the extra GET carrying a probe Origin header."""
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
-    p = urlparse(url); base = f"{p.scheme}://{p.netloc}"
-    status, headers, body = fetch(url, max_bytes=262144)
-    findings = (check_headers(headers) + check_csp(headers) + check_hsts(headers)
+    status, headers, body, chain, final_url = fetch_with_redirects(url, max_bytes=262144)
+    p = urlparse(final_url); base = f"{p.scheme}://{p.netloc}"
+    findings = (evaluate_redirects(chain)
+                + check_headers(headers) + check_csp(headers) + check_hsts(headers)
                 + check_policy_headers(headers) + check_cookies(headers)
-                + check_html(body, url))
+                + check_cache_compression(headers, final_url, len(body))
+                + check_html(body, final_url))
     if cors_probe:
         try:
             _, probe_headers, _ = fetch(url, extra_headers={"Origin": PROBE_ORIGIN})
@@ -500,11 +762,16 @@ def scan(url, tls=True, cors_probe=True):
     if p.scheme == "https":
         if tls:
             f, tls_info = check_tls(p.hostname, p.port or 443); findings += f
-    else:
-        findings.append(Finding("no-https", "Site served over plain HTTP", "critical", url, "Redirect all traffic to HTTPS."))
+    elif not any(f.id == "redirect-https-downgrade" for f in findings):
+        # An http URL that upgraded to https never lands here; an https URL
+        # downgraded to http is already reported by evaluate_redirects().
+        findings.append(Finding("no-https", "Site served over plain HTTP", "critical", final_url, "Redirect all traffic to HTTPS."))
     findings += check_paths(base)
     score = max(0, 100 - sum(SEV_SCORE[f.severity] for f in findings))
     grade = "A" if score >= 90 else "B" if score >= 75 else "C" if score >= 60 else "D" if score >= 40 else "F"
-    return {"target": url, "status": status, "tls": tls_info, "score": score, "grade": grade,
+    counts = {sev: sum(1 for f in findings if f.severity == sev) for sev in SEVERITY_ORDER}
+    return {"target": url, "final_url": final_url, "redirects": chain,
+            "status": status, "tls": tls_info, "score": score, "grade": grade,
+            "severity_counts": counts,
             "scanned_at": datetime.now(timezone.utc).isoformat(),
             "findings": [asdict(f) for f in findings]}

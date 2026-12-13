@@ -1,12 +1,10 @@
-$ python -m sentinelscope https://example.com --i-am-authorized
-Target https://example.com  Score 36/100  Grade F  Findings 10
-[HIGH    ] HSTS missing - strict-transport-security header not present.
-[HIGH    ] Content-Security-Policy missing - content-security-policy header not present.
-[MEDIUM  ] X-Content-Type-Options missing - x-content-type-options header not present.
-[MEDIUM  ] Clickjacking protection missing - x-frame-options header not present.
-[LOW     ] Referrer-Policy missing - referrer-policy header not present.
-[LOW     ] Permissions-Policy missing - permissions-policy header not present.
-[LOW     ] Server banner disclosed - cloudflare
-[LOW     ] COOP missing - cross-origin-opener-policy header not present; cross-origin isolation is not declared.
-[LOW     ] COEP missing - cross-origin-embedder-policy header not present; cross-origin isolation is not declared.
-[LOW     ] CORP missing - cross-origin-resource-policy header not present; cross-origin isolation is not declared.
+# Captured against a local demo server (127.0.0.1:8765) that redirects
+# /old -> /login and serves a login page with strong security headers but
+# no Cache-Control and no compression. Not a real site.
+$ python -m sentinelscope http://127.0.0.1:8765/old --i-am-authorized --no-cors-probe
+Target http://127.0.0.1:8765/old  Score 72/100  Grade C  Findings 4
+  Redirect 301: http://127.0.0.1:8765/old -> http://127.0.0.1:8765/login
+[LOW     ] Server banner disclosed - BaseHTTP/0.6 Python/3.12.3
+[INFO    ] No Cache-Control on an apparently sensitive response - Response sets a cookie or is on a login/account-like path, but sends no Cache-Control; shared caches and browsers fall back to heuristics.
+[INFO    ] Compressible response sent uncompressed - text/html body of 1362 bytes with no Content-Encoding, although the request advertised gzip/deflate.
+[CRITICAL] Site served over plain HTTP - http://127.0.0.1:8765/login
