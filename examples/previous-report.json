@@ -1,0 +1,99 @@
+{
+  "target": "http://127.0.0.1:8765/",
+  "final_url": "http://127.0.0.1:8765/",
+  "redirects": [],
+  "status": 200,
+  "tls": {},
+  "dns": {
+    "skipped": "no registrable domain for host '127.0.0.1' (IP literal, localhost, or invalid name)"
+  },
+  "score": 11,
+  "grade": "F",
+  "severity_counts": {
+    "info": 0,
+    "low": 6,
+    "medium": 2,
+    "high": 2,
+    "critical": 1
+  },
+  "scanned_at": "2026-12-13T02:55:44.018442+00:00",
+  "findings": [
+    {
+      "id": "header-strict-transport-security",
+      "title": "HSTS missing",
+      "severity": "high",
+      "detail": "strict-transport-security header not present.",
+      "recommendation": "Add Strict-Transport-Security: max-age=31536000; includeSubDomains"
+    },
+    {
+      "id": "header-content-security-policy",
+      "title": "Content-Security-Policy missing",
+      "severity": "high",
+      "detail": "content-security-policy header not present.",
+      "recommendation": "Add a restrictive CSP to mitigate XSS and injection."
+    },
+    {
+      "id": "header-x-content-type-options",
+      "title": "X-Content-Type-Options missing",
+      "severity": "medium",
+      "detail": "x-content-type-options header not present.",
+      "recommendation": "Add X-Content-Type-Options: nosniff"
+    },
+    {
+      "id": "header-x-frame-options",
+      "title": "Clickjacking protection missing",
+      "severity": "medium",
+      "detail": "x-frame-options header not present.",
+      "recommendation": "Add X-Frame-Options: DENY or frame-ancestors in CSP."
+    },
+    {
+      "id": "header-referrer-policy",
+      "title": "Referrer-Policy missing",
+      "severity": "low",
+      "detail": "referrer-policy header not present.",
+      "recommendation": "Add Referrer-Policy: strict-origin-when-cross-origin"
+    },
+    {
+      "id": "header-permissions-policy",
+      "title": "Permissions-Policy missing",
+      "severity": "low",
+      "detail": "permissions-policy header not present.",
+      "recommendation": "Restrict camera, microphone and geolocation by default."
+    },
+    {
+      "id": "info-server",
+      "title": "Server banner disclosed",
+      "severity": "low",
+      "detail": "BaseHTTP/0.6 Python/3.12.3",
+      "recommendation": "Remove or genericize the Server header."
+    },
+    {
+      "id": "header-cross-origin-opener-policy",
+      "title": "COOP missing",
+      "severity": "low",
+      "detail": "cross-origin-opener-policy header not present; cross-origin isolation is not declared.",
+      "recommendation": "Set Cross-Origin-Opener-Policy: same-origin."
+    },
+    {
+      "id": "header-cross-origin-embedder-policy",
+      "title": "COEP missing",
+      "severity": "low",
+      "detail": "cross-origin-embedder-policy header not present; cross-origin isolation is not declared.",
+      "recommendation": "Set Cross-Origin-Embedder-Policy: require-corp or credentialless."
+    },
+    {
+      "id": "header-cross-origin-resource-policy",
+      "title": "CORP missing",
+      "severity": "low",
+      "detail": "cross-origin-resource-policy header not present; cross-origin isolation is not declared.",
+      "recommendation": "Set Cross-Origin-Resource-Policy: same-origin (or same-site)."
+    },
+    {
+      "id": "no-https",
+      "title": "Site served over plain HTTP",
+      "severity": "critical",
+      "detail": "http://127.0.0.1:8765/",
+      "recommendation": "Redirect all traffic to HTTPS."
+    }
+  ]
+}

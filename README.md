@@ -12,7 +12,8 @@ SentinelScope checks the security configuration of a website you own or are
 explicitly authorized to test, then produces a scored report (0–100, grade A–F)
 in the terminal, JSON, SARIF, and a shareable HTML page. It can scan several
 URLs at once — listed directly or taken from a `sitemap.xml` — and ranks them
-worst-first in a comparison summary.
+worst-first in a comparison summary, compare a scan against a previous JSON
+report (`--diff`), and check the domain's SPF/DMARC/CAA DNS records.
 
 ## What it checks
 
@@ -36,8 +37,28 @@ worst-first in a comparison summary.
   echoes it back — especially with credentials — is flagged.
 - **TLS** — negotiated protocol version, weak cipher, and certificate
   validity (expired, expiring within 30/7 days, not yet valid, apparently
-  self-signed). Grading is a pure function (`evaluate_tls`), unit-tested
-  offline.
+  self-signed). The leaf certificate's DER is also parsed directly (small
+  built-in ASN.1 reader, no dependencies): SANs and hostname coverage
+  (wildcard rules included), issuer, validity length over 398 days, weak
+  signature algorithms (MD5/SHA-1), and weak keys (RSA under 2048 bits,
+  EC under P-256). The parsed certificate details land in the JSON report
+  under `tls.certificate`. Grading is pure functions (`evaluate_tls`,
+  `analyze_certificate`), unit-tested offline.
+- **DNS (SPF, DMARC, CAA)** — via DNS-over-HTTPS (Cloudflare's JSON API by
+  default; `--doh-url` to change resolver, `--no-dns` to skip). Missing
+  records, SPF `+all`/`?all`/`~all`, duplicate records, more than 10
+  lookup-causing SPF mechanisms, DMARC `p=none`/partial `pct=`/`sp=none`,
+  and CAA records that restrict no CA are graded. A failed lookup is an
+  `info` note and never aborts the scan; absence is not claimed for a
+  record type that could not be fetched. IP-literal and localhost targets
+  skip DNS automatically.
+- **Diff vs a previous report** — `--diff previous.json` reports new,
+  fixed, and remaining findings per target, severity changes, and the
+  score change (batch average for multi-URL scans), in the terminal and
+  embedded in `--json`/`--html` output. A serious regression — a new or
+  worsened-to high/critical finding, a target that now errors, or a score
+  drop of 10+ — exits `1`, so CI can gate on "did we get worse?" as well
+  as on `--fail-on`.
 - **Page HTML** — mixed content on HTTPS pages (active vs passive) and
   cross-origin scripts/stylesheets without Subresource Integrity, or with a
   malformed `integrity` value.
@@ -73,6 +94,11 @@ python -m sentinelscope https://example.com https://example.com/login --i-am-aut
 python -m sentinelscope --sitemap https://example.com/sitemap.xml --i-am-authorized
 # CI gating + SARIF for code-scanning dashboards:
 python -m sentinelscope https://example.com --i-am-authorized --fail-on high --sarif report.sarif
+# Compare against the last saved report (exit 1 on a serious regression):
+python -m sentinelscope https://example.com --i-am-authorized --diff previous.json --json report.json
+# Skip the DNS checks, or use a different DNS-over-HTTPS resolver:
+python -m sentinelscope https://example.com --i-am-authorized --no-dns
+python -m sentinelscope https://example.com --i-am-authorized --doh-url https://dns.google/resolve
 ```
 
 A batch scans at most `--max-urls` URLs (default 20, hard cap 100);
@@ -83,9 +109,14 @@ sitemap names them — check the list is in your authorized scope first.
 
 `--fail-on <severity>` (`info|low|medium|high|critical`) makes the exit
 code non-zero when any finding is at or above that severity, for CI
-pipelines. Exit codes: `0` scan completed and threshold not met; `1` scan
-or report error, a batch target failed, or the `--fail-on` threshold was
-met; `2` usage error or missing `--i-am-authorized`.
+pipelines. `--diff FILE` compares against a previous `--json` report
+(single or batch; targets matched by URL) and exits `1` on a serious
+regression as defined above; the diff is printed and embedded in the new
+JSON/HTML report. Exit codes: `0` scan completed, threshold not met, no
+serious regression; `1` scan or report error, a batch target failed, the
+`--fail-on` threshold was met, or `--diff` found a serious regression;
+`2` usage error, missing `--i-am-authorized`, or an unreadable/invalid
+`--diff` file (checked before scanning).
 
 `--sarif FILE` writes a SARIF 2.1.0 log: one rule per finding type, one
 result per finding located at the scanned URL, severities mapped to
@@ -97,7 +128,9 @@ written permission to test.
 
 A scan makes a handful of GET requests: the page itself, one CORS probe (same
 URL with a probe `Origin` header; skip with `--no-cors-probe`), the exposed-file
-paths, and one TLS handshake for HTTPS targets (skip with `--no-tls`).
+paths, one TLS handshake for HTTPS targets (skip with `--no-tls`), and three
+DNS-over-HTTPS queries for SPF/DMARC/CAA (skip with `--no-dns`). Note the
+queried domain name is sent to the DoH resolver (Cloudflare by default).
 
 ## Sample output
 
@@ -133,10 +166,32 @@ Target http://127.0.0.1:8765/old  Score 72/100  Grade C  Findings 4
 - **Static HTML only.** Mixed-content and SRI checks parse the served markup;
   resources injected by JavaScript at runtime are invisible to them. SRI is
   checked for presence and hash format, not recomputed against the file.
-- **TLS sees the negotiated parameters only.** It reports the version/cipher
-  this client negotiated; it does not prove the server would reject older
-  protocols or weak ciphers from a different client, and it does not audit
-  the full chain, OCSP, or key strength.
+- **TLS sees the negotiated parameters and the leaf certificate only.** It
+  reports the version/cipher this client negotiated; it does not prove the
+  server would reject older protocols or weak ciphers from a different
+  client. The stdlib `ssl` API does not expose the presented chain on
+  Python < 3.13, so intermediates/root are not audited (the JSON says so
+  under `tls.chain`; on 3.13+ `get_verified_chain()` is used if present
+  and issuer/subject linkage is checked). Signatures are not verified by
+  SentinelScope itself, and revocation (OCSP/CRL) and CT logs are not
+  checked. The handshake already verified chain and hostname against the
+  system trust store, so a hostname-mismatch finding mainly surfaces
+  through the library API, not a live scan.
+- **DNS checks guess the registrable domain.** SPF/DMARC/CAA live at the
+  apex, which cannot be derived exactly without the Public Suffix List
+  (not in the standard library). The last two labels are used, or three
+  for a small built-in list of second-level suffixes (`co.uk`, `com.au`,
+  …); private suffixes such as `tenant.github.io` will be guessed wrong
+  and the parent domain's records graded instead — the queried domain is
+  always in the JSON under `dns.domain`, so check it. Only that one name
+  is read: SPF `include`/`redirect` targets are not followed (the
+  10-lookup count covers the record itself), DMARC organizational-domain
+  fallback beyond the guess is not done, CAA tree-climbing from a
+  subdomain is not simulated, and DKIM is not checked (its selector is
+  not discoverable from DNS alone).
+- **Diff identity is (finding id, detail).** The same check firing with a
+  different detail — another cookie, another URL, a changed day count —
+  shows as one fixed plus one new finding rather than unchanged.
 - **CORS reflection is tested with a single probe origin.** A server that
   reflects only some origins (e.g. any `*.example.com`) can pass this probe
   while still being too permissive.
@@ -147,15 +202,16 @@ Target http://127.0.0.1:8765/old  Score 72/100  Grade C  Findings 4
 
 ## Roadmap
 
-- [ ] DNS checks: SPF, DKIM, DMARC
+- [ ] DKIM checks (needs a selector)
 - [ ] security.txt validation
 - [ ] Subdomain takeover fingerprints
 - [ ] Arabic report template
 
 ## Tests
 
-40 tests, standard library only; they run offline (several use temporary
-localhost servers):
+58 tests, standard library only; they run offline (several use temporary
+localhost servers, DNS is fully mocked, certificate parsing is tested
+against locally generated fixture certificates):
 
 ```bash
 python -m pytest tests -q

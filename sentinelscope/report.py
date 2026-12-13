@@ -94,6 +94,39 @@ def _target_section(r):
             f"<div class=score>{r['score']}/100 · Grade {r['grade']}</div>"
             f"{chain}<table>{_finding_rows(r)}</table>")
 
+def _diff_section(diff):
+    score = diff["score"]
+    delta = score["delta"]
+    delta_text = f"{delta:+g}" if delta is not None else "n/a"
+    rows = []
+    for target in diff["targets"]:
+        label = html.escape(target["target"])
+        if target.get("status"):
+            label += f" ({html.escape(target['status'])} target)"
+        if target.get("current_error"):
+            rows.append(f"<li>{label}: now errors: "
+                        f"{html.escape(target['current_error'])}</li>")
+        for kind, sign in (("new", "+"), ("fixed", "-")):
+            for f in target[kind]:
+                rows.append(
+                    f"<li>{sign} [{html.escape(f['severity'].upper())}] {label} "
+                    f"{html.escape(f['id'])} - {html.escape(f['detail'])}</li>")
+        for change in target["severity_changed"]:
+            rows.append(f"<li>~ {label} {html.escape(change['id'])}: severity "
+                        f"{html.escape(change['from'])} -&gt; "
+                        f"{html.escape(change['to'])}</li>")
+    regression = ""
+    if diff["regression"]:
+        reasons = "".join(f"<li>{html.escape(r)}</li>"
+                          for r in diff["regression_reasons"])
+        regression = f"<p>Serious regression:</p><ul>{reasons}</ul>"
+    listing = f"<ul>{''.join(rows)}</ul>" if rows else "<p>No finding changes.</p>"
+    return (f"<h2>Diff vs previous report</h2>"
+            f"<p>Score {score['previous']} -&gt; {score['current']} ({delta_text}); "
+            f"{diff['summary']['new']} new, {diff['summary']['fixed']} fixed, "
+            f"{diff['summary']['remaining']} remaining finding(s).</p>"
+            f"{regression}{listing}")
+
 def to_html(r):
     if "results" in r:
         s = r["summary"]
@@ -113,6 +146,8 @@ def to_html(r):
         body = comparison + "".join(_target_section(t) for t in r["results"])
     else:
         body = _target_section(r)
+    if r.get("diff"):
+        body += _diff_section(r["diff"])
     return f"""<!doctype html><html><head><meta charset=utf-8><title>SentinelScope Report</title>
 <style>body{{font-family:system-ui;margin:40px;background:#0f172a;color:#e2e8f0}}table{{width:100%;border-collapse:collapse}}
 td,th{{padding:12px;border-bottom:1px solid #334155;vertical-align:top;text-align:left}}.score{{font-size:64px;font-weight:800}}</style></head>

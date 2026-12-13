@@ -2,7 +2,9 @@ import argparse, sys
 from . import __version__
 from .scanner import (scan, scan_many, fetch_sitemap, severity_at_least,
                       SEVERITY_ORDER, MAX_URLS_DEFAULT, MAX_URLS_HARD)
+from .dns_checks import DEFAULT_DOH_URL
 from .report import to_json, to_html, to_sarif
+from .report_diff import compare_reports, load_report_file
 
 def _print_target(r):
     if r.get("error"):
@@ -14,14 +16,49 @@ def _print_target(r):
     for f in r["findings"]:
         print(f"[{f['severity'].upper():8}] {f['title']} - {f['detail']}")
 
+_DIFF_PRINT_CAP = 20
+
+def _print_diff(diff):
+    score = diff["score"]
+    delta = score["delta"]
+    delta_text = f"{delta:+g}" if delta is not None else "n/a"
+    print(f"Diff vs previous report: score {score['previous']} -> "
+          f"{score['current']} ({delta_text}); "
+          f"{diff['summary']['new']} new, {diff['summary']['fixed']} fixed, "
+          f"{diff['summary']['remaining']} remaining finding(s)")
+    for target in diff["targets"]:
+        label = target["target"]
+        if target.get("status"):
+            label += f" ({target['status']} target)"
+        if target.get("current_error"):
+            print(f"  {label}: now errors: {target['current_error']}")
+            continue
+        for kind, sign in (("new", "+"), ("fixed", "-")):
+            for f in target[kind][:_DIFF_PRINT_CAP]:
+                print(f"  {sign} [{f['severity'].upper():8}] {label} "
+                      f"{f['id']} - {f['detail']}")
+            extra = len(target[kind]) - _DIFF_PRINT_CAP
+            if extra > 0:
+                print(f"  {sign} ... and {extra} more {kind} finding(s) "
+                      f"for {label}")
+        for change in target["severity_changed"]:
+            print(f"  ~ {label} {change['id']}: severity "
+                  f"{change['from']} -> {change['to']}")
+    if diff["regression"]:
+        print("Serious regression vs previous report:", file=sys.stderr)
+        for reason in diff["regression_reasons"]:
+            print(f"  - {reason}", file=sys.stderr)
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="sentinelscope",
         description="Authorized web security posture scanner",
         epilog="Exit codes: 0 = scan completed (and --fail-on threshold not met); "
-               "1 = scan/report error, a target in a batch failed, or the "
-               "--fail-on threshold was met; 2 = usage error or missing "
-               "--i-am-authorized.")
+               "1 = scan/report error, a target in a batch failed, the "
+               "--fail-on threshold was met, or --diff found a serious "
+               "regression (new/worsened high+ finding, a target that now "
+               "errors, or a score drop of 10+); 2 = usage error, missing "
+               "--i-am-authorized, or an unreadable/invalid --diff file.")
     ap.add_argument("urls", nargs="*", metavar="URL",
                     help="one or more URLs to scan (optional if --sitemap is given)")
     ap.add_argument("--sitemap", metavar="URL",
@@ -36,7 +73,15 @@ def main(argv=None):
     ap.add_argument("--html", metavar="FILE"); ap.add_argument("--json", metavar="FILE")
     ap.add_argument("--sarif", metavar="FILE", help="write a SARIF 2.1.0 report")
     ap.add_argument("--i-am-authorized", action="store_true", help="Confirm you own or may test this target")
+    ap.add_argument("--diff", metavar="FILE",
+                    help="compare against a previous JSON report: new/fixed/"
+                         "remaining findings and score change; exit 1 on a "
+                         "serious regression")
     ap.add_argument("--no-tls", action="store_true", help="Skip the TLS handshake/certificate check")
+    ap.add_argument("--no-dns", action="store_true",
+                    help="Skip SPF/DMARC/CAA checks (DNS-over-HTTPS)")
+    ap.add_argument("--doh-url", metavar="URL", default=DEFAULT_DOH_URL,
+                    help=f"DNS-over-HTTPS JSON endpoint (default {DEFAULT_DOH_URL})")
     ap.add_argument("--no-cors-probe", action="store_true", help="Skip the extra request with a probe Origin header")
     ap.add_argument("--version", action="version", version=f"sentinelscope {__version__}")
     a = ap.parse_args(argv)
@@ -46,6 +91,12 @@ def main(argv=None):
         ap.error("give at least one URL or --sitemap URL")
     if not a.i_am_authorized:
         print("Refusing to scan: pass --i-am-authorized to confirm you own or may test this target.", file=sys.stderr); return 2
+    previous = None
+    if a.diff:
+        try:
+            previous = load_report_file(a.diff)
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr); return 2
     urls = list(a.urls)
     if a.sitemap:
         sitemap_url = a.sitemap if a.sitemap.startswith(("http://", "https://")) else "https://" + a.sitemap
@@ -60,7 +111,8 @@ def main(argv=None):
             print("Error: sitemap listed no page URLs.", file=sys.stderr); return 1
         print(f"Sitemap {sitemap_url}: {len(found)} URL(s)")
         urls += found
-    kwargs = {"tls": not a.no_tls, "cors_probe": not a.no_cors_probe}
+    kwargs = {"tls": not a.no_tls, "cors_probe": not a.no_cors_probe,
+              "dns": not a.no_dns, "doh_url": a.doh_url}
     batch = len(urls) > 1
     try:
         r = scan_many(urls, max_urls=a.max_urls, **kwargs) if batch else scan(urls[0], **kwargs)
@@ -84,6 +136,12 @@ def main(argv=None):
             _print_target(target)
     else:
         _print_target(r)
+    diff = None
+    if previous is not None:
+        diff = compare_reports(previous, r)
+        r["diff"] = diff  # included in --json/--html output
+        print()
+        _print_diff(diff)
     try:
         if a.json:
             with open(a.json, "w") as fh: fh.write(to_json(r))
@@ -104,5 +162,7 @@ def main(argv=None):
             print(f"Failing: findings at or above '{a.fail_on}' severity present (--fail-on).",
                   file=sys.stderr)
             return 1
+    if diff is not None and diff["regression"]:
+        return 1
     return 0
 if __name__ == "__main__": raise SystemExit(main())

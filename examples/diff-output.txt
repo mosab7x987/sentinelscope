@@ -1,0 +1,23 @@
+# Captured against a local demo server (127.0.0.1:8765), not a real site.
+# First scan saved examples/previous-report.json (score 11). The server was
+# then changed to add Referrer-Policy and a weak CSP, and re-scanned with
+# --diff. The new high CSP findings and the 11-point score drop are a
+# serious regression, so the exit code is 1.
+$ python -m sentinelscope http://127.0.0.1:8765/ --i-am-authorized --no-cors-probe --diff examples/previous-report.json
+Target http://127.0.0.1:8765/  Score 0/100  Grade F  Findings 14
+[... findings list omitted ...]
+
+Diff vs previous report: score 11 -> 0 (-11); 5 new, 2 fixed, 9 remaining finding(s)
+  + [HIGH    ] http://127.0.0.1:8765/ csp-unsafe-inline-script - script sources include 'unsafe-inline', which largely defeats CSP XSS protection.
+  + [HIGH    ] http://127.0.0.1:8765/ csp-wildcard-script - script sources include the * wildcard.
+  + [MEDIUM  ] http://127.0.0.1:8765/ csp-no-default-src - Directives not listed explicitly are unrestricted without a default-src fallback.
+  + [MEDIUM  ] http://127.0.0.1:8765/ csp-no-object-src - Neither object-src nor default-src is set, so plugins/objects are unrestricted.
+  + [LOW     ] http://127.0.0.1:8765/ csp-no-base-uri - Without base-uri an injected <base> tag can redirect relative URLs.
+  - [HIGH    ] http://127.0.0.1:8765/ header-content-security-policy - content-security-policy header not present.
+  - [LOW     ] http://127.0.0.1:8765/ header-referrer-policy - referrer-policy header not present.
+Serious regression vs previous report:
+  - http://127.0.0.1:8765/: new high finding csp-unsafe-inline-script
+  - http://127.0.0.1:8765/: new high finding csp-wildcard-script
+  - overall score dropped 11 points (11 -> 0)
+$ echo $?
+1

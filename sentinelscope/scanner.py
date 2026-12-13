@@ -2,16 +2,14 @@
 from __future__ import annotations
 import gzip, json, re, socket, ssl, urllib.request, urllib.error, zlib
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, asdict
+from dataclasses import asdict
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
 
-@dataclass
-class Finding:
-    id: str; title: str; severity: str; detail: str; recommendation: str
-
-SEV_SCORE = {"critical": 25, "high": 15, "medium": 8, "low": 3, "info": 0}
+from .cert_analysis import analyze_certificate, analyze_chain
+from .dns_checks import DEFAULT_DOH_URL, check_dns
+from .findings import Finding, SEV_SCORE, SEVERITY_ORDER  # re-exported
 # Sent as the Origin of one extra GET to test whether the server reflects
 # arbitrary origins in Access-Control-Allow-Origin. It never resolves.
 PROBE_ORIGIN = "https://sentinelscope-probe.example"
@@ -65,7 +63,7 @@ def _decompress(body, headers, cap):
     return body  # e.g. br: not advertised, left as-is (HTML checks see noise)
 
 def _request_once(url, timeout, extra_headers, max_bytes):
-    headers = {"User-Agent": "SentinelScope/1.3 (authorized security audit)",
+    headers = {"User-Agent": "SentinelScope/1.4 (authorized security audit)",
                "Accept-Encoding": "gzip, deflate"}
     headers.update(extra_headers or {})
     req = urllib.request.Request(url, headers=headers)
@@ -451,14 +449,42 @@ def evaluate_tls(version, cert, cipher=None, now=None):
     return out
 
 def check_tls(host, port=443, timeout=10):
+    """Handshake plus leaf-certificate analysis. The handshake verifies the
+    chain and hostname against the system trust store; on top of that the
+    leaf DER is parsed for SANs, issuer, validity window, signature
+    algorithm and key strength (cert_analysis). The presented chain is
+    only available through get_verified_chain() on Python 3.13+; when it
+    is missing, info records that instead of pretending to audit it."""
     ctx = ssl.create_default_context()
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:
             with ctx.wrap_socket(sock, server_hostname=host) as ss:
                 cert = ss.getpeercert(); version = ss.version(); cipher = ss.cipher()
+                der = ss.getpeercert(binary_form=True)
+                chain_ders = None
+                get_chain = getattr(ss, "get_verified_chain", None)
+                if get_chain is not None:
+                    try:
+                        chain_ders = get_chain()
+                    except Exception:
+                        chain_ders = None
+        findings = evaluate_tls(version, cert, cipher)
+        cert_findings, cert_info = analyze_certificate(cert=cert, der=der,
+                                                       hostname=host)
+        findings += cert_findings
         info = {"version": version, "expires": cert.get("notAfter"),
-                "cipher": cipher[0] if cipher else None}
-        return evaluate_tls(version, cert, cipher), info
+                "cipher": cipher[0] if cipher else None,
+                "certificate": cert_info}
+        if chain_ders:
+            chain_findings, chain_info = analyze_chain(chain_ders)
+            findings += chain_findings
+            info["chain"] = chain_info
+        else:
+            info["chain"] = {"length": None,
+                             "note": "presented chain not exposed by the "
+                                     "stdlib ssl API on this Python; only the "
+                                     "leaf certificate was analyzed"}
+        return findings, info
     except Exception as e:
         return [Finding("tls-error", "TLS handshake failed", "high", str(e), "Verify certificate chain and TLS configuration.")], {}
 
@@ -685,8 +711,6 @@ def fetch_sitemap(url, limit=MAX_URLS_DEFAULT, timeout=10):
             break
     return pages[:limit]
 
-SEVERITY_ORDER = ["info", "low", "medium", "high", "critical"]
-
 def severity_at_least(findings, threshold):
     """True if any finding (dicts or Finding objects) is at or above the
     threshold severity. Used for --fail-on CI gating."""
@@ -696,7 +720,8 @@ def severity_at_least(findings, threshold):
     return any(SEVERITY_ORDER.index(f["severity"] if isinstance(f, dict) else f.severity) >= floor
                for f in findings)
 
-def scan_many(urls, max_urls=MAX_URLS_DEFAULT, tls=True, cors_probe=True):
+def scan_many(urls, max_urls=MAX_URLS_DEFAULT, tls=True, cors_probe=True,
+              dns=True, doh_url=DEFAULT_DOH_URL, dns_query=None):
     """Scan several URLs in order. Duplicates are dropped, at most
     max_urls (clamped to MAX_URLS_HARD) are scanned and the rest counted
     as truncated, and one URL failing is recorded as an error entry
@@ -710,7 +735,8 @@ def scan_many(urls, max_urls=MAX_URLS_DEFAULT, tls=True, cors_probe=True):
     results = []
     for url in selected:
         try:
-            results.append(scan(url, tls=tls, cors_probe=cors_probe))
+            results.append(scan(url, tls=tls, cors_probe=cors_probe, dns=dns,
+                                doh_url=doh_url, dns_query=dns_query))
         except Exception as e:
             results.append({"target": url, "error": str(e), "score": None,
                             "grade": None, "findings": []})
@@ -738,9 +764,13 @@ def scan_many(urls, max_urls=MAX_URLS_DEFAULT, tls=True, cors_probe=True):
     return {"results": results, "summary": summary,
             "scanned_at": datetime.now(timezone.utc).isoformat()}
 
-def scan(url, tls=True, cors_probe=True):
+def scan(url, tls=True, cors_probe=True, dns=True, doh_url=DEFAULT_DOH_URL,
+         dns_query=None):
     """Scan one page. tls=False skips the TLS handshake check;
-    cors_probe=False skips the extra GET carrying a probe Origin header."""
+    cors_probe=False skips the extra GET carrying a probe Origin header;
+    dns=False skips the SPF/DMARC/CAA DNS-over-HTTPS checks (doh_url
+    chooses the resolver, dns_query injects a query callable for tests).
+    DNS checks are skipped automatically for IP-literal/localhost hosts."""
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
     status, headers, body, chain, final_url = fetch_with_redirects(url, max_bytes=262144)
@@ -767,11 +797,18 @@ def scan(url, tls=True, cors_probe=True):
         # downgraded to http is already reported by evaluate_redirects().
         findings.append(Finding("no-https", "Site served over plain HTTP", "critical", final_url, "Redirect all traffic to HTTPS."))
     findings += check_paths(base)
+    if dns:
+        dns_findings, dns_info = check_dns(p.hostname, endpoint=doh_url,
+                                           query=dns_query)
+        findings += dns_findings
+    else:
+        dns_info = {"skipped": "disabled (--no-dns)"}
     score = max(0, 100 - sum(SEV_SCORE[f.severity] for f in findings))
     grade = "A" if score >= 90 else "B" if score >= 75 else "C" if score >= 60 else "D" if score >= 40 else "F"
     counts = {sev: sum(1 for f in findings if f.severity == sev) for sev in SEVERITY_ORDER}
     return {"target": url, "final_url": final_url, "redirects": chain,
-            "status": status, "tls": tls_info, "score": score, "grade": grade,
+            "status": status, "tls": tls_info, "dns": dns_info,
+            "score": score, "grade": grade,
             "severity_counts": counts,
             "scanned_at": datetime.now(timezone.utc).isoformat(),
             "findings": [asdict(f) for f in findings]}

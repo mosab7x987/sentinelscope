@@ -245,9 +245,9 @@ def test_scan_local_server_cors_reflection_and_flags():
     finally:
         server.shutdown(); server.server_close()
 
-def test_version_is_1_3_0():
+def test_version_is_1_4_0():
     import sentinelscope
-    assert sentinelscope.__version__ == "1.3.0"
+    assert sentinelscope.__version__ == "1.4.0"
 
 # --- v1.3.0: batch/sitemap, redirect chains, cache/compression,
 # --- --fail-on, SARIF ---
@@ -509,7 +509,7 @@ def test_sarif_structure_levels_and_rule_dedup():
     assert doc["$schema"].endswith("sarif-2.1.0.json")
     run = doc["runs"][0]
     driver = run["tool"]["driver"]
-    assert driver["name"] == "SentinelScope" and driver["version"] == "1.3.0"
+    assert driver["name"] == "SentinelScope" and driver["version"] == "1.4.0"
     rules = {r["id"]: r for r in driver["rules"]}
     assert set(rules) == {"cors-wildcard", "hsts-no-preload"}  # deduplicated
     # Highest severity seen wins for the rule default level.
@@ -675,3 +675,508 @@ def test_cli_fail_on_not_met_returns_zero():
         assert run(["https://example.com/", "--i-am-authorized"]) == 0
     finally:
         cli.scan = original
+
+# --- v1.4.0: --diff, DNS (SPF/DMARC/CAA via DoH), certificate analysis ---
+
+def _finding(fid, severity, detail="d"):
+    return {"id": fid, "title": fid, "severity": severity,
+            "detail": detail, "recommendation": "fix it"}
+
+def _report(target, score, findings):
+    return {"target": target, "final_url": target, "redirects": [],
+            "score": score, "grade": "B", "scanned_at": "2026-12-13",
+            "findings": findings}
+
+def test_diff_new_fixed_remaining_and_score():
+    from sentinelscope.report_diff import compare_reports
+    prev = _report("https://example.com/", 70, [
+        _finding("header-x-frame-options", "medium"),
+        _finding("cookie-secure", "high", "Cookie 'a' lacks secure"),
+        _finding("cookie-secure", "high", "Cookie 'a' lacks secure"),  # duplicate
+        _finding("hsts-no-preload", "info")])
+    curr = _report("https://example.com/", 82, [
+        _finding("cookie-secure", "high", "Cookie 'a' lacks secure"),
+        _finding("hsts-no-preload", "info"),
+        _finding("referrer-policy-weak", "low")])
+    diff = compare_reports(prev, curr)
+    assert diff["score"] == {"previous": 70, "current": 82, "delta": 12}
+    assert diff["summary"]["new"] == 1
+    assert diff["summary"]["fixed"] == 2   # header + one duplicate cookie
+    assert diff["summary"]["remaining"] == 2
+    target = diff["targets"][0]
+    assert [f["id"] for f in target["new"]] == ["referrer-policy-weak"]
+    assert {f["id"] for f in target["fixed"]} == {"header-x-frame-options", "cookie-secure"}
+    assert diff["regression"] is False     # a new low finding is not serious
+    # Same single target, URL string differs only by a trailing slash:
+    # still compared as one target, not added+removed.
+    diff = compare_reports(prev, _report("https://example.com", 70, prev["findings"]))
+    assert diff["added_targets"] == [] and diff["removed_targets"] == []
+    assert diff["summary"]["remaining"] == 4
+
+def test_diff_regression_rules():
+    from sentinelscope.report_diff import compare_reports
+    base = _report("https://example.com/", 90, [_finding("x", "low")])
+    # New high finding -> regression.
+    diff = compare_reports(base, _report("https://example.com/", 88,
+                                         [_finding("x", "low"),
+                                          _finding("cors-wildcard", "high")]))
+    assert diff["regression"] and "cors-wildcard" in diff["regression_reasons"][0]
+    # New medium only, small score drop -> no regression.
+    diff = compare_reports(base, _report("https://example.com/", 82,
+                                         [_finding("x", "low"),
+                                          _finding("y", "medium")]))
+    assert diff["regression"] is False
+    # Score drop of 10+ alone -> regression.
+    diff = compare_reports(base, _report("https://example.com/", 79,
+                                         [_finding("x", "low")]))
+    assert diff["regression"] and "score dropped" in diff["regression_reasons"][0]
+    # Severity worsening to high -> regression; improvement is counted.
+    prev = _report("https://example.com/", 90,
+                   [_finding("a", "medium"), _finding("b", "high")])
+    curr = _report("https://example.com/", 90,
+                   [_finding("a", "high"), _finding("b", "low")])
+    diff = compare_reports(prev, curr)
+    assert diff["summary"]["severity_worsened"] == 1
+    assert diff["summary"]["severity_improved"] == 1
+    assert diff["regression"] is True
+    changed = {c["id"]: c for c in diff["targets"][0]["severity_changed"]}
+    assert changed["a"]["from"] == "medium" and changed["a"]["to"] == "high"
+    # Worsening that stays below high is not a serious regression.
+    diff = compare_reports(_report("https://example.com/", 90, [_finding("a", "low")]),
+                           _report("https://example.com/", 90, [_finding("a", "medium")]))
+    assert diff["regression"] is False
+
+def test_diff_batch_added_removed_and_error_targets():
+    from sentinelscope.report_diff import compare_reports
+    prev = {"results": [_report("https://a.example/", 80, [_finding("x", "low")]),
+                        _report("https://b.example/", 60, [_finding("y", "medium")])],
+            "summary": {"average_score": 70.0}}
+    curr = {"results": [{"target": "https://a.example/", "error": "refused",
+                         "score": None, "grade": None, "findings": []},
+                        _report("https://c.example/", 50, [_finding("z", "critical")])],
+            "summary": {"average_score": 50.0}}
+    diff = compare_reports(prev, curr)
+    assert diff["added_targets"] == ["https://c.example/"]
+    assert diff["removed_targets"] == ["https://b.example/"]
+    assert diff["score"]["delta"] == -20.0
+    assert diff["summary"]["new"] == 1       # added target's finding
+    assert diff["summary"]["fixed"] == 1     # removed target's finding
+    assert diff["regression"] is True
+    reasons = " ".join(diff["regression_reasons"])
+    assert "now errors" in reasons and "new target" in reasons
+
+def test_diff_load_report_file_validation(tmp_path):
+    import json
+    from sentinelscope.report_diff import load_report_file
+    good = tmp_path / "prev.json"
+    good.write_text(json.dumps(_report("https://example.com/", 90, [])))
+    assert load_report_file(str(good))["score"] == 90
+    for name, content in [("bad.json", "not json"),
+                          ("shape.json", json.dumps({"hello": 1})),
+                          ("finding.json", json.dumps(_report(
+                              "https://example.com/", 90,
+                              [{"id": "x", "severity": "bogus"}])))]:
+        path = tmp_path / name
+        path.write_text(content)
+        try:
+            load_report_file(str(path))
+            raise AssertionError(f"expected ValueError for {name}")
+        except ValueError:
+            pass
+    try:
+        load_report_file(str(tmp_path / "missing.json"))
+        raise AssertionError("expected ValueError for missing file")
+    except ValueError:
+        pass
+
+def test_cli_diff_exit_codes_json_embedding_and_no_dns(tmp_path):
+    import io, json
+    from contextlib import redirect_stdout, redirect_stderr
+    import sentinelscope.cli as cli
+    prev = _report("https://example.com/", 90, [_finding("hsts-no-preload", "info")])
+    prev_path = tmp_path / "prev.json"
+    prev_path.write_text(json.dumps(prev))
+    calls = []
+    def fake_scan(url, **kwargs):
+        calls.append(kwargs)
+        return _report(url, 90, [_finding("hsts-no-preload", "info")])
+    original = cli.scan
+    cli.scan = fake_scan
+    try:
+        def run(argv):
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                return cli.main(argv), out.getvalue()
+        code, text = run(["https://example.com/", "--i-am-authorized",
+                          "--diff", str(prev_path)])
+        assert code == 0 and "Diff vs previous report" in text
+        assert "0 new, 0 fixed, 1 remaining" in text
+        assert calls[-1]["dns"] is True
+        # --no-dns and --doh-url reach scan(); diff lands in the JSON report.
+        out_json = tmp_path / "out.json"
+        code, _ = run(["https://example.com/", "--i-am-authorized", "--no-dns",
+                       "--doh-url", "https://doh.example/dns-query",
+                       "--diff", str(prev_path), "--json", str(out_json)])
+        assert code == 0
+        assert calls[-1]["dns"] is False
+        assert calls[-1]["doh_url"] == "https://doh.example/dns-query"
+        assert json.loads(out_json.read_text())["diff"]["summary"]["remaining"] == 1
+        # A new critical finding is a serious regression: exit 1.
+        cli.scan = lambda url, **kw: _report(
+            url, 60, [_finding("hsts-no-preload", "info"),
+                      _finding("no-https", "critical")])
+        code, text = run(["https://example.com/", "--i-am-authorized",
+                          "--diff", str(prev_path)])
+        assert code == 1 and "+ [CRITICAL]" in text
+        # Invalid --diff file: exit 2 and no scan is attempted.
+        bad = tmp_path / "bad.json"; bad.write_text("{nope")
+        cli.scan = fake_scan; before = len(calls)
+        code, _ = run(["https://example.com/", "--i-am-authorized",
+                       "--diff", str(bad)])
+        assert code == 2 and len(calls) == before
+    finally:
+        cli.scan = original
+
+def test_registrable_domain_guess():
+    from sentinelscope.dns_checks import registrable_domain_guess as guess
+    assert guess("example.com") == "example.com"
+    assert guess("www.example.com") == "example.com"
+    assert guess("deep.sub.example.com.") == "example.com"
+    assert guess("www.example.co.uk") == "example.co.uk"
+    assert guess("example.com.au") == "example.com.au"
+    assert guess("127.0.0.1") is None
+    assert guess("::1") is None
+    assert guess("localhost") is None
+    assert guess("app.localhost") is None
+    assert guess("co.uk") is None
+    assert guess("singlelabel") is None
+    assert guess("-bad-.example.com") is None
+    assert guess(None) is None
+
+def test_evaluate_spf_variants():
+    from sentinelscope.dns_checks import evaluate_spf
+    assert evaluate_spf(None, "example.com") == []  # lookup failed: no claim
+    f = evaluate_spf([], "example.com")
+    assert _ids(f) == ["dns-spf-missing"] and f[0].severity == "medium"
+    assert _ids(evaluate_spf(["some verification token"], "example.com")) == ["dns-spf-missing"]
+    assert evaluate_spf(["v=spf1 include:_spf.example.com -all"], "example.com") == []
+    f = evaluate_spf(["v=spf1 +all"], "example.com")
+    assert _ids(f) == ["dns-spf-plus-all"] and f[0].severity == "high"
+    assert _ids(evaluate_spf(["v=spf1 all"], "example.com")) == ["dns-spf-plus-all"]
+    assert _ids(evaluate_spf(["v=spf1 ?all"], "example.com")) == ["dns-spf-neutral-all"]
+    f = evaluate_spf(["v=spf1 ~all"], "example.com")
+    assert _ids(f) == ["dns-spf-softfail-all"] and f[0].severity == "low"
+    f = evaluate_spf(["v=spf1 -all", "v=spf1 ~all"], "example.com")
+    assert "dns-spf-multiple" in _ids(f)
+    many = "v=spf1 " + " ".join(f"include:s{i}.example.com" for i in range(11)) + " -all"
+    assert _ids(evaluate_spf([many], "example.com")) == ["dns-spf-too-many-lookups"]
+    assert "dns-spf-ptr" in _ids(evaluate_spf(["v=spf1 ptr -all"], "example.com"))
+
+def test_evaluate_dmarc_variants():
+    from sentinelscope.dns_checks import evaluate_dmarc
+    assert evaluate_dmarc(None, "example.com") == []
+    f = evaluate_dmarc([], "example.com")
+    assert _ids(f) == ["dns-dmarc-missing"] and f[0].severity == "medium"
+    assert evaluate_dmarc(["v=DMARC1; p=reject; rua=mailto:d@example.com"],
+                          "example.com") == []
+    f = evaluate_dmarc(["v=DMARC1; p=none; rua=mailto:d@example.com"], "example.com")
+    assert _ids(f) == ["dns-dmarc-policy-none"] and f[0].severity == "low"
+    assert _ids(evaluate_dmarc(["v=DMARC1; rua=mailto:d@example.com"],
+                               "example.com")) == ["dns-dmarc-no-policy"]
+    assert _ids(evaluate_dmarc(["v=DMARC1; p=bogus"], "example.com")) == \
+        ["dns-dmarc-policy-invalid"]
+    assert _ids(evaluate_dmarc(["v=DMARC1; p=reject; pct=50"], "example.com")) == \
+        ["dns-dmarc-pct-partial"]
+    assert _ids(evaluate_dmarc(["v=DMARC1; p=reject; sp=none"], "example.com")) == \
+        ["dns-dmarc-subdomain-none"]
+    f = evaluate_dmarc(["v=DMARC1; p=reject", "v=DMARC1; p=none"], "example.com")
+    assert "dns-dmarc-multiple" in _ids(f)
+
+def test_evaluate_caa_and_parse():
+    from sentinelscope.dns_checks import evaluate_caa, parse_caa_record
+    assert evaluate_caa(None, "example.com") == []
+    f = evaluate_caa([], "example.com")
+    assert _ids(f) == ["dns-caa-missing"] and f[0].severity == "low"
+    assert evaluate_caa(['0 issue "letsencrypt.org"',
+                         '0 iodef "mailto:sec@example.com"'], "example.com") == []
+    assert evaluate_caa(['0 issue ";"'], "example.com") == []  # no CA may issue
+    assert _ids(evaluate_caa(['0 iodef "mailto:sec@example.com"'],
+                             "example.com")) == ["dns-caa-no-issue"]
+    assert _ids(evaluate_caa(["not a caa record"], "example.com")) == \
+        ["dns-caa-malformed"]
+    assert parse_caa_record('128 issuewild "ca.example"') == (128, "issuewild", "ca.example")
+    raw = bytes([0, 5]) + b"issue" + b"letsencrypt.org"
+    hex_form = "\\# %d %s" % (len(raw), raw.hex().upper())
+    assert parse_caa_record(hex_form) == (0, "issue", "letsencrypt.org")
+    assert parse_caa_record("999 issue \"x\"") is None
+    assert parse_caa_record("") is None
+
+def test_doh_query_parsing_and_errors():
+    import io, json
+    from sentinelscope.dns_checks import doh_query, DnsError
+    class Response(io.BytesIO):
+        def __enter__(self): return self
+        def __exit__(self, *args): self.close()
+    seen = {}
+    def opener_for(payload):
+        def opener(request):
+            seen["url"] = request.full_url
+            seen["accept"] = request.get_header("Accept")
+            return Response(json.dumps(payload).encode())
+        return opener
+    payload = {"Status": 0, "Answer": [
+        {"type": 5, "data": "alias.example.com."},
+        {"type": 16, "data": '"v=spf1 include:_spf.example.com " "-all"'}]}
+    records = doh_query("example.com", "TXT", opener=opener_for(payload))
+    assert records == ["v=spf1 include:_spf.example.com -all"]  # chunks joined, CNAME skipped
+    assert "name=example.com" in seen["url"] and "type=TXT" in seen["url"]
+    assert seen["accept"] == "application/dns-json"
+    payload = {"Status": 0, "Answer": [{"type": 257, "data": '0 issue "letsencrypt.org"'}]}
+    assert doh_query("example.com", "CAA", opener=opener_for(payload)) == \
+        ['0 issue "letsencrypt.org"']
+    assert doh_query("nope.example", "TXT",
+                     opener=opener_for({"Status": 3})) == []          # NXDOMAIN
+    assert doh_query("example.com", "TXT",
+                     opener=opener_for({"Status": 0})) == []          # no answer
+    for payload in ({"Status": 2}, {"Status": 5}):
+        try:
+            doh_query("example.com", "TXT", opener=opener_for(payload))
+            raise AssertionError("expected DnsError")
+        except DnsError:
+            pass
+    def boom(request):
+        raise OSError("network unreachable")
+    try:
+        doh_query("example.com", "TXT", opener=boom)
+        raise AssertionError("expected DnsError")
+    except DnsError:
+        pass
+
+def test_check_dns_mocked_partial_failure_and_skip():
+    from sentinelscope.dns_checks import check_dns
+    records = {("example.com", "TXT"): ["v=spf1 +all"],
+               ("example.com", "CAA"): ['0 issue "letsencrypt.org"']}
+    def query(name, record_type):
+        if name.startswith("_dmarc."):
+            raise RuntimeError("resolver timeout")
+        return records[(name, record_type)]
+    findings, info = check_dns("www.example.com", query=query)
+    ids = _ids(findings)
+    assert "dns-spf-plus-all" in ids
+    assert "dns-dmarc-missing" not in ids   # failed lookup claims no absence
+    assert "dns-lookup-failed" in ids
+    assert [f.severity for f in findings if f.id == "dns-lookup-failed"] == ["info"]
+    assert info["domain"] == "example.com" and info["dmarc"] is None
+    assert "dmarc" in info["errors"]
+    # Every lookup failing: one info finding, no exception, no score impact.
+    def dead(name, record_type):
+        raise RuntimeError("down")
+    findings, info = check_dns("example.com", query=dead)
+    assert _ids(findings) == ["dns-lookup-failed"]
+    assert set(info["errors"]) == {"spf", "dmarc", "caa"}
+    # IP hosts skip DNS entirely and never call the query function.
+    def forbidden(name, record_type):
+        raise AssertionError("query must not be called for IP hosts")
+    findings, info = check_dns("127.0.0.1", query=forbidden)
+    assert findings == [] and "skipped" in info
+
+def test_scan_dns_integration_and_opt_out():
+    from http.server import BaseHTTPRequestHandler
+    import sentinelscope.scanner as scanner
+    from sentinelscope.findings import Finding
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            body = b"<html><body>ok</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+    server, base = _local_server(Handler)
+    original = scanner.check_dns
+    scanner.check_dns = lambda host, endpoint=None, query=None: (
+        [Finding("dns-spf-missing", "No SPF record", "medium", "d", "r")],
+        {"domain": "example.com", "errors": {}})
+    try:
+        r = scanner.scan(base + "/", tls=False, cors_probe=False)
+        assert "dns-spf-missing" in [f["id"] for f in r["findings"]]
+        assert r["dns"]["domain"] == "example.com"
+        r = scanner.scan(base + "/", tls=False, cors_probe=False, dns=False)
+        assert "dns-spf-missing" not in [f["id"] for f in r["findings"]]
+        assert "disabled" in r["dns"]["skipped"]
+        # Real check_dns against a loopback URL skips without any network.
+        scanner.check_dns = original
+        r = scanner.scan(base + "/", tls=False, cors_probe=False)
+        assert "skipped" in r["dns"]
+        assert not any(f["id"].startswith("dns-") for f in r["findings"])
+    finally:
+        scanner.check_dns = original
+        server.shutdown(); server.server_close()
+
+# Self-signed fixtures generated locally with openssl for parser tests
+# (not real sites): RSA-2048/SHA-256 with SANs, and RSA-1024/SHA-1 weak.
+_GOOD_CERT_B64 = (
+    "MIIDkzCCAnugAwIBAgIUf/P4i3ej9lOCL/v4opz7TIxNjnkwDQYJKoZIhvcNAQELBQAwOTEUMBIG"
+    "A1UEAwwLZXhhbXBsZS5jb20xFDASBgNVBAoMC0V4YW1wbGUgSW5jMQswCQYDVQQGEwJVUzAeFw0y"
+    "NjEyMTMwMjUzNTJaFw0yNzEyMTMwMjUzNTJaMDkxFDASBgNVBAMMC2V4YW1wbGUuY29tMRQwEgYD"
+    "VQQKDAtFeGFtcGxlIEluYzELMAkGA1UEBhMCVVMwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEK"
+    "AoIBAQCd/R6+492BcIAjUVYE/aiSl8lgNcduVK4D1gqgpY6dD7NFU4N8AWL8ObSgVlx9f7Xdaj3B"
+    "FpPHh2/kALKonS/gGB2oTfPTBIZKgFUKwoJg8hDsgK4uNM5Epxf7IHXu/n61jHKbAin6ap8tDHQl"
+    "PeOlUAE309qV+7XRbn24D0iFa/X0cwSRUdIMqPhCzciCrQG1vAmOUbj80eroH28G/TN+sCFbtubf"
+    "BhK+jhTcS8D8XORUmnjWCYBk6W19nSZPbBYssnSx1SvFPa11tPAGizAxtX+na3QCGKy7QUmVJrZl"
+    "fvC2C/ecIpLkK2YpOF8rl7X3o/J3HZiiJWk7gDYGGX1FAgMBAAGjgZIwgY8wHQYDVR0OBBYEFGEe"
+    "YnKGCX0knJFcfJym7l5RmvMQMB8GA1UdIwQYMBaAFGEeYnKGCX0knJFcfJym7l5RmvMQMA8GA1Ud"
+    "EwEB/wQFMAMBAf8wPAYDVR0RBDUwM4ILZXhhbXBsZS5jb22CD3d3dy5leGFtcGxlLmNvbYINKi5l"
+    "eGFtcGxlLm9yZ4cEfwAAATANBgkqhkiG9w0BAQsFAAOCAQEACxcFJNPlveDoxpQZMyU/9pGld4M9"
+    "DFVrlsWbTZRdfUU0tUX+OAmsZE4/WKH/w2OyFQwFjv7thcuQekHtbZUGCcOSm9rYu0gf4jXQ85IX"
+    "KLuyzFq2vn0l5VNDWp6b22uw9BDdADlODgzoajBe3o4GZ1oQMu5mDaLrJ61nIJlT0aCEXCbr+k8g"
+    "jnZzNQGS9Ig4c3IEsYOFaIVZ616Y7baaHUwjF4FHJkOyFvkV9GuOCFKK/Ca9Duy1OaVKMKjdnaGl"
+    "Vc7J6U/5jqNHQbJNx0zMNf4BphcnnTd8Tah+rJnKQRJn4Hp4mlpkrukXBQtli7D0bJvXUXQ6wPv+"
+    "cebPlim8DA==")
+_WEAK_CERT_B64 = (
+    "MIICLzCCAZigAwIBAgIUYfrHvbgOGqjbSaM2kLwNlYlclnQwDQYJKoZIhvcNAQEFBQAwGzEZMBcG"
+    "A1UEAwwQd2Vhay5leGFtcGxlLmNvbTAeFw0yNjEyMTMwMjUzNTJaFw0yOTAzMTcwMjUzNTJaMBsx"
+    "GTAXBgNVBAMMEHdlYWsuZXhhbXBsZS5jb20wgZ8wDQYJKoZIhvcNAQEBBQADgY0AMIGJAoGBAN7d"
+    "jsrrZwWYwwFDSGcU1hkCs84haNhxS3VT9vvhKrdfMbfFGmOF9mlBbeyhdvi5C3u0rzLRFhenrXjq"
+    "bIe4+K8bdExVH5HZvY5gowGyjsUsrnMoweAscpDDggHgtZ2z+Y8GQs+gSEnbBCf+dsoeHcINEhnM"
+    "pEAQOT6cH+8IEJqxAgMBAAGjcDBuMB0GA1UdDgQWBBSug3HMoBxci1IQiqJZJyLNApelTTAfBgNV"
+    "HSMEGDAWgBSug3HMoBxci1IQiqJZJyLNApelTTAPBgNVHRMBAf8EBTADAQH/MBsGA1UdEQQUMBKC"
+    "EHdlYWsuZXhhbXBsZS5jb20wDQYJKoZIhvcNAQEFBQADgYEAQwTT7SFHJx+uU2/yEvIv80vOTKVP"
+    "nZXTbdkv4K8kx134FoztbnzZX54bWrbMsZwjlLzgu3IWwtYLrJ7n0k4yT6iwU/ee1FaogG6PXYl3"
+    "Ficn4SiXjRyj5/MM3W0iUrtjxypP0l4d8sbJCDeQtbOkQwhwSexsv5u9qR9gTmU2Yt8=")
+
+def test_parse_der_certificate_fixture():
+    import base64
+    from sentinelscope.cert_analysis import parse_der_certificate, analyze_certificate
+    der = base64.b64decode(_GOOD_CERT_B64)
+    info = parse_der_certificate(der)
+    assert info["subject_attrs"]["CN"] == "example.com"
+    assert info["subject_attrs"]["O"] == "Example Inc"
+    assert info["issuer"] == info["subject"] and info["self_issued"] is True
+    assert info["san_dns"] == ["example.com", "www.example.com", "*.example.org"]
+    assert info["san_ips"] == ["127.0.0.1"]
+    assert info["validity_days"] == 365 and info["version"] == 3
+    assert info["signature_algorithm"] == "sha256WithRSAEncryption"
+    assert info["public_key"] == {"algorithm": "RSA",
+                                  "algorithm_oid": "1.2.840.113549.1.1.1",
+                                  "rsa_bits": 2048}
+    findings, info = analyze_certificate(der=der, hostname="www.example.com")
+    assert findings == [] and info["hostname_match"] is True
+    assert info["matched_san"] == "www.example.com"
+    findings, info = analyze_certificate(der=der, hostname="api.example.org")
+    assert findings == [] and info["matched_san"] == "*.example.org"
+    findings, info = analyze_certificate(der=der, hostname="127.0.0.1")
+    assert findings == [] and info["hostname_match"] is True
+
+def test_analyze_certificate_weak_mismatch_and_malformed():
+    import base64
+    from sentinelscope.cert_analysis import analyze_certificate, parse_der_certificate, DerError
+    der = base64.b64decode(_WEAK_CERT_B64)
+    findings, info = analyze_certificate(der=der, hostname="weak.example.com")
+    by_id = {f.id: f.severity for f in findings}
+    assert by_id == {"tls-long-validity": "low", "tls-weak-signature": "high",
+                     "tls-weak-key": "high"}
+    assert info["public_key"]["rsa_bits"] == 1024
+    assert info["signature_algorithm"] == "sha1WithRSAEncryption"
+    findings, info = analyze_certificate(der=der, hostname="other.example.com")
+    assert "tls-hostname-mismatch" in _ids(findings)
+    assert info["hostname_match"] is False and info["matched_san"] is None
+    # Malformed DER is reported, never raised into a scan.
+    findings, info = analyze_certificate(der=b"\x30\x03\x02\x01\x05",
+                                         hostname="example.com")
+    assert "parse_error" in info
+    for bad in (b"", b"not der", der[:40]):
+        try:
+            parse_der_certificate(bad)
+            raise AssertionError("expected DerError")
+        except DerError:
+            pass
+
+def test_hostname_matches_and_dict_certificate():
+    from sentinelscope.cert_analysis import hostname_matches, analyze_certificate
+    assert hostname_matches("example.com", "EXAMPLE.com.")
+    assert hostname_matches("*.example.com", "www.example.com")
+    assert not hostname_matches("*.example.com", "example.com")
+    assert not hostname_matches("*.example.com", "a.b.example.com")
+    assert not hostname_matches("*.example.com", "wwwexample.com")
+    assert not hostname_matches("", "example.com")
+    # getpeercert()-dict shape: SAN present and matching.
+    cert = {"subject": ((("commonName", "example.com"),),),
+            "issuer": ((("commonName", "Example CA"),),),
+            "subjectAltName": (("DNS", "example.com"), ("DNS", "*.example.com")),
+            "notBefore": "Jan  1 00:00:00 2026 GMT",
+            "notAfter": "Jan  1 00:00:00 2027 GMT",
+            "serialNumber": "01", "version": 3}
+    findings, info = analyze_certificate(cert=cert, hostname="www.example.com")
+    assert findings == [] and info["issuer"] == "CN=Example CA"
+    # No SAN at all: CN alone is flagged.
+    findings, _ = analyze_certificate(
+        cert={**cert, "subjectAltName": ()}, hostname="example.com")
+    assert _ids(findings) == ["tls-san-missing"]
+
+def test_analyze_chain_linkage():
+    import base64
+    from sentinelscope.cert_analysis import analyze_chain
+    good = base64.b64decode(_GOOD_CERT_B64)
+    weak = base64.b64decode(_WEAK_CERT_B64)
+    findings, info = analyze_chain([good, good])  # self-issued: linkage holds
+    assert findings == [] and info["length"] == 2
+    assert info["root_self_issued"] is True
+    findings, info = analyze_chain([good, weak])  # issuer != next subject
+    assert _ids(findings) == ["tls-chain-broken"]
+    findings, info = analyze_chain([b"junk"])
+    assert findings == [] and info["subjects"] == [None]
+
+def test_check_tls_wiring_with_mocked_socket():
+    import base64
+    import sentinelscope.scanner as scanner
+    der = base64.b64decode(_WEAK_CERT_B64)
+    cert_dict = {"subject": ((("commonName", "weak.example.com"),),),
+                 "issuer": ((("commonName", "weak.example.com"),),),
+                 "subjectAltName": (("DNS", "weak.example.com"),),
+                 "notBefore": "Jan  1 00:00:00 2026 GMT",
+                 "notAfter": "Jan  1 00:00:00 2029 GMT"}
+    class FakeTlsSocket:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def getpeercert(self, binary_form=False):
+            return der if binary_form else cert_dict
+        def version(self): return "TLSv1.3"
+        def cipher(self): return ("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256)
+    class FakeContext:
+        def wrap_socket(self, sock, server_hostname=None):
+            assert server_hostname == "weak.example.com"
+            return FakeTlsSocket()
+    class FakeRawSocket:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+    orig_ctx, orig_conn = scanner.ssl.create_default_context, scanner.socket.create_connection
+    scanner.ssl.create_default_context = lambda: FakeContext()
+    scanner.socket.create_connection = lambda addr, timeout=None: FakeRawSocket()
+    try:
+        findings, info = scanner.check_tls("weak.example.com")
+    finally:
+        scanner.ssl.create_default_context = orig_ctx
+        scanner.socket.create_connection = orig_conn
+    ids = _ids(findings)
+    for expected in ("tls-weak-signature", "tls-weak-key", "tls-long-validity",
+                     "tls-self-signed"):
+        assert expected in ids, ids
+    assert info["version"] == "TLSv1.3"
+    assert info["certificate"]["san_dns"] == ["weak.example.com"]
+    assert info["certificate"]["hostname_match"] is True
+    # No get_verified_chain on the fake (like Python < 3.13): said honestly.
+    assert info["chain"]["length"] is None and "leaf" in info["chain"]["note"]
+
+def test_html_report_diff_section_escaping():
+    from sentinelscope.report import to_html
+    from sentinelscope.report_diff import compare_reports
+    prev = _report("https://example.com/", 90, [])
+    curr = _report("https://example.com/", 60,
+                   [_finding("no-https", "critical", "<script>x</script>")])
+    curr["diff"] = compare_reports(prev, curr)
+    page = to_html(curr)
+    assert "Diff vs previous report" in page
+    assert "Serious regression" in page
+    assert "<script>x</script>" not in page
