@@ -30,6 +30,7 @@ import re
 import urllib.parse
 import urllib.request
 
+from . import __version__
 from .findings import Finding
 
 DEFAULT_DOH_URL = "https://cloudflare-dns.com/dns-query"
@@ -95,7 +96,7 @@ def doh_query(name, record_type, endpoint=DEFAULT_DOH_URL, timeout=5, opener=Non
     url = endpoint + "?" + urllib.parse.urlencode({"name": name, "type": record_type})
     request = urllib.request.Request(url, headers={
         "Accept": "application/dns-json",
-        "User-Agent": "SentinelScope/1.4 (authorized security audit)",
+        "User-Agent": f"SentinelScope/{__version__} (authorized security audit)",
     })
     try:
         response = opener(request) if opener else urllib.request.urlopen(request, timeout=timeout)

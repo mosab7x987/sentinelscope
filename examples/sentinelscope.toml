@@ -1,0 +1,28 @@
+# Example SentinelScope config: python -m sentinelscope --config examples/sentinelscope.toml --i-am-authorized
+# Flat keys only, mirroring the CLI options. CLI flags override these
+# values; unknown keys, wrong types and out-of-range values are errors.
+# --i-am-authorized deliberately cannot be set here.
+# Needs Python 3.11+ (tomllib); everything else works on 3.10.
+
+urls = ["https://example.com/", "https://example.com/login"]
+# sitemap = "https://example.com/sitemap.xml"
+
+max_urls = 20        # 1-100
+concurrency = 4      # 1-16, targets scanned in parallel (1 = sequential)
+fail_on = "high"     # info|low|medium|high|critical
+
+no_tls = false
+no_dns = false
+no_cors_probe = false
+# doh_url = "https://dns.google/resolve"
+
+json = "report.json"
+html = "report.html"
+# sarif = "report.sarif"
+badge = "badge.svg"
+badge_label = "SentinelScope"
+
+# Monitor mode: alert only on a serious regression vs the baseline.
+# monitor = "sentinelscope-baseline.json"
+# alert = "sentinelscope-alert.txt"
+# diff = "previous.json"

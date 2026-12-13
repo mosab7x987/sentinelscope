@@ -2,14 +2,16 @@
 from __future__ import annotations
 import gzip, json, re, socket, ssl, urllib.request, urllib.error, zlib
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
 
+from . import SCHEMA_VERSION, __version__
 from .cert_analysis import analyze_certificate, analyze_chain
 from .dns_checks import DEFAULT_DOH_URL, check_dns
-from .findings import Finding, SEV_SCORE, SEVERITY_ORDER  # re-exported
+from .findings import Finding, SEV_SCORE, SEVERITY_ORDER, grade_for_score  # re-exported
 # Sent as the Origin of one extra GET to test whether the server reflects
 # arbitrary origins in Access-Control-Allow-Origin. It never resolves.
 PROBE_ORIGIN = "https://sentinelscope-probe.example"
@@ -63,7 +65,7 @@ def _decompress(body, headers, cap):
     return body  # e.g. br: not advertised, left as-is (HTML checks see noise)
 
 def _request_once(url, timeout, extra_headers, max_bytes):
-    headers = {"User-Agent": "SentinelScope/1.4 (authorized security audit)",
+    headers = {"User-Agent": f"SentinelScope/{__version__} (authorized security audit)",
                "Accept-Encoding": "gzip, deflate"}
     headers.update(extra_headers or {})
     req = urllib.request.Request(url, headers=headers)
@@ -659,6 +661,8 @@ def check_cache_compression(headers, url="", body_len=0):
 
 MAX_URLS_DEFAULT = 20
 MAX_URLS_HARD = 100       # a batch never scans more than this, whatever is asked
+CONCURRENCY_DEFAULT = 4   # targets scanned in parallel by default
+CONCURRENCY_HARD = 16     # a batch never runs more scans at once than this
 MAX_CHILD_SITEMAPS = 5    # sitemap-index children followed
 
 def parse_sitemap(data):
@@ -720,26 +724,41 @@ def severity_at_least(findings, threshold):
     return any(SEVERITY_ORDER.index(f["severity"] if isinstance(f, dict) else f.severity) >= floor
                for f in findings)
 
-def scan_many(urls, max_urls=MAX_URLS_DEFAULT, tls=True, cors_probe=True,
-              dns=True, doh_url=DEFAULT_DOH_URL, dns_query=None):
-    """Scan several URLs in order. Duplicates are dropped, at most
-    max_urls (clamped to MAX_URLS_HARD) are scanned and the rest counted
-    as truncated, and one URL failing is recorded as an error entry
-    instead of aborting the batch. Returns per-target results plus a
+def scan_many(urls, max_urls=MAX_URLS_DEFAULT, concurrency=CONCURRENCY_DEFAULT,
+              tls=True, cors_probe=True, dns=True, doh_url=DEFAULT_DOH_URL,
+              dns_query=None):
+    """Scan several URLs, up to `concurrency` of them in parallel
+    (1 = sequential; hard cap CONCURRENCY_HARD). Duplicates are dropped,
+    at most max_urls (clamped to MAX_URLS_HARD) are scanned and the rest
+    counted as truncated, and one URL failing is recorded as an error
+    entry instead of aborting the batch. Results keep the input order
+    regardless of completion order. Returns per-target results plus a
     comparison summary ranked worst-score first (errors last)."""
     if max_urls < 1:
         raise ValueError("max_urls must be at least 1")
+    if not 1 <= concurrency <= CONCURRENCY_HARD:
+        raise ValueError(f"concurrency must be between 1 and {CONCURRENCY_HARD}")
     limit = min(max_urls, MAX_URLS_HARD)
     unique = list(dict.fromkeys(urls))
     selected, truncated = unique[:limit], len(unique) - min(len(unique), limit)
-    results = []
-    for url in selected:
+
+    def scan_one(url):
         try:
-            results.append(scan(url, tls=tls, cors_probe=cors_probe, dns=dns,
-                                doh_url=doh_url, dns_query=dns_query))
+            return scan(url, tls=tls, cors_probe=cors_probe, dns=dns,
+                        doh_url=doh_url, dns_query=dns_query)
         except Exception as e:
-            results.append({"target": url, "error": str(e), "score": None,
-                            "grade": None, "findings": []})
+            return {"target": url, "error": str(e), "score": None,
+                    "grade": None, "findings": []}
+
+    workers = min(concurrency, len(selected))
+    if workers <= 1:
+        results = [scan_one(url) for url in selected]
+    else:
+        # executor.map yields in input order; scan_one never raises, so
+        # one target's failure cannot cancel or reorder the others.
+        with ThreadPoolExecutor(max_workers=workers,
+                                thread_name_prefix="sentinelscope") as pool:
+            results = list(pool.map(scan_one, selected))
     ok = [r for r in results if "error" not in r]
     ranking = sorted(ok, key=lambda r: (r["score"], r["target"]))
     ranking += [r for r in results if "error" in r]
@@ -748,7 +767,7 @@ def scan_many(urls, max_urls=MAX_URLS_DEFAULT, tls=True, cors_probe=True,
     summary = {
         "total": len(results), "scanned": len(ok),
         "errors": len(results) - len(ok), "truncated": truncated,
-        "limit": limit,
+        "limit": limit, "concurrency": concurrency,
         "average_score": round(sum(r["score"] for r in ok) / len(ok), 1) if ok else None,
         "best": None,  # filled below
         "worst": ({"target": ranking[0]["target"], "score": ranking[0]["score"]}
@@ -761,7 +780,8 @@ def scan_many(urls, max_urls=MAX_URLS_DEFAULT, tls=True, cors_probe=True,
     if ok:
         best = max(ok, key=lambda r: r["score"])
         summary["best"] = {"target": best["target"], "score": best["score"]}
-    return {"results": results, "summary": summary,
+    return {"schema_version": SCHEMA_VERSION, "results": results,
+            "summary": summary,
             "scanned_at": datetime.now(timezone.utc).isoformat()}
 
 def scan(url, tls=True, cors_probe=True, dns=True, doh_url=DEFAULT_DOH_URL,
@@ -804,9 +824,10 @@ def scan(url, tls=True, cors_probe=True, dns=True, doh_url=DEFAULT_DOH_URL,
     else:
         dns_info = {"skipped": "disabled (--no-dns)"}
     score = max(0, 100 - sum(SEV_SCORE[f.severity] for f in findings))
-    grade = "A" if score >= 90 else "B" if score >= 75 else "C" if score >= 60 else "D" if score >= 40 else "F"
+    grade = grade_for_score(score)
     counts = {sev: sum(1 for f in findings if f.severity == sev) for sev in SEVERITY_ORDER}
-    return {"target": url, "final_url": final_url, "redirects": chain,
+    return {"schema_version": SCHEMA_VERSION,
+            "target": url, "final_url": final_url, "redirects": chain,
             "status": status, "tls": tls_info, "dns": dns_info,
             "score": score, "grade": grade,
             "severity_counts": counts,

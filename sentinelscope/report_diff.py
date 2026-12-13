@@ -17,22 +17,24 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 
+from . import SCHEMA_VERSION
 from .findings import SEVERITY_ORDER
 
 _RANK = {sev: i for i, sev in enumerate(SEVERITY_ORDER)}
 SCORE_DROP_REGRESSION = 10
 
 
-def load_report_file(path):
+def load_report_file(path, label="--diff"):
     """Read and validate a previous JSON report. Raises ValueError with a
-    user-facing message on any problem."""
+    user-facing message on any problem. `label` names the CLI option the
+    file came from, for error messages (--diff / --monitor)."""
     try:
         with open(path, encoding="utf-8") as fh:
             report = json.load(fh)
     except OSError as e:
-        raise ValueError(f"cannot read --diff file {path}: {e}") from e
+        raise ValueError(f"cannot read {label} file {path}: {e}") from e
     except json.JSONDecodeError as e:
-        raise ValueError(f"--diff file {path} is not valid JSON: {e}") from e
+        raise ValueError(f"{label} file {path} is not valid JSON: {e}") from e
     _targets(report, path)  # validates shape
     return report
 
@@ -40,6 +42,13 @@ def load_report_file(path):
 def _targets(report, source="report"):
     if not isinstance(report, dict):
         raise ValueError(f"{source}: expected a JSON object from a previous scan")
+    schema = report.get("schema_version")
+    if schema is not None and schema != SCHEMA_VERSION:
+        # Missing = pre-1.5.0 report, same shape as schema 1. Anything
+        # else (newer schema, wrong type) is refused, not guessed at.
+        raise ValueError(f"{source}: unsupported schema_version {schema!r} "
+                         f"(this version reads schema {SCHEMA_VERSION} and "
+                         "pre-1.5.0 reports without the field)")
     if "results" in report:
         targets = report["results"]
         if not isinstance(targets, list):

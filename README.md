@@ -10,10 +10,13 @@
 
 SentinelScope checks the security configuration of a website you own or are
 explicitly authorized to test, then produces a scored report (0–100, grade A–F)
-in the terminal, JSON, SARIF, and a shareable HTML page. It can scan several
-URLs at once — listed directly or taken from a `sitemap.xml` — and ranks them
-worst-first in a comparison summary, compare a scan against a previous JSON
-report (`--diff`), and check the domain's SPF/DMARC/CAA DNS records.
+in the terminal, JSON, SARIF, a self-contained interactive HTML page, and an
+SVG score badge. It can scan several URLs at once in parallel — listed
+directly or taken from a `sitemap.xml` — and ranks them worst-first in a
+comparison summary, compare a scan against a previous JSON report (`--diff`),
+monitor a site against a saved baseline and alert only on regression
+(`--monitor`), take its common options from a TOML config file (`--config`),
+and check the domain's SPF/DMARC/CAA DNS records.
 
 ## What it checks
 
@@ -59,6 +62,39 @@ report (`--diff`), and check the domain's SPF/DMARC/CAA DNS records.
   worsened-to high/critical finding, a target that now errors, or a score
   drop of 10+ — exits `1`, so CI can gate on "did we get worse?" as well
   as on `--fail-on`.
+- **Monitor mode** — `--monitor baseline.json --alert alert.txt` for
+  cron/CI: the first run saves the scan as the baseline; later runs
+  compare against it and write an alert **only** on a serious regression
+  (same definition as `--diff`), exiting `1`. The baseline is updated
+  only after a clean, fully successful run, so a regression keeps
+  alerting until it is fixed — or consciously accepted with
+  `--monitor-accept`. A clean run removes a stale alert file, so "alert
+  file exists" means "the latest run regressed". Without `--alert` the
+  alert is printed to stderr. Baseline/alert writes are atomic.
+- **Parallel batch** — `--concurrency N` (default 4, hard cap 16,
+  `1` = sequential) scans batch targets in parallel. Results and the
+  comparison summary keep input order regardless of completion order,
+  and one target failing is an isolated error entry, never a cancelled
+  batch.
+- **SVG score badge** — `--badge badge.svg` writes a locally generated,
+  self-contained badge (no external fonts/images/links) showing score
+  and grade, colored green/amber/orange/red by grade. A batch badges
+  its average score; a scan with no score (every target errored) badges
+  grey "no score", never a fake 0. `--badge-label` changes the left text.
+- **TOML config** — `--config sentinelscope.toml` supplies the common
+  options (`urls`, `fail_on`, `max_urls`, `concurrency`, `no_dns`,
+  report paths, `monitor`/`alert`, …); CLI flags override it.
+  Validation is strict: unknown keys, wrong types and out-of-range
+  values are errors, not silently ignored. `--i-am-authorized` cannot
+  be set in the config — it stays an explicit per-run flag. Needs
+  Python 3.11+ (`tomllib`); everything else works on 3.10.
+- **Versioned JSON** — `--json` output (and monitor baselines) carries
+  `"schema_version": 1`. Pre-1.5.0 reports without the field are still
+  accepted by `--diff`/`--monitor`; a report claiming a newer schema is
+  refused rather than misread.
+- **Interactive HTML** — the `--html` report is one self-contained file
+  (inline CSS/JS only) with severity filter buttons (with counts) and a
+  text search over findings. With JavaScript off, everything is visible.
 - **Page HTML** — mixed content on HTTPS pages (active vs passive) and
   cross-origin scripts/stylesheets without Subresource Integrity, or with a
   malformed `integrity` value.
@@ -96,14 +132,33 @@ python -m sentinelscope --sitemap https://example.com/sitemap.xml --i-am-authori
 python -m sentinelscope https://example.com --i-am-authorized --fail-on high --sarif report.sarif
 # Compare against the last saved report (exit 1 on a serious regression):
 python -m sentinelscope https://example.com --i-am-authorized --diff previous.json --json report.json
+# Monitor mode for cron/CI: baseline on first run, alert file only on regression:
+python -m sentinelscope https://example.com --i-am-authorized --monitor baseline.json --alert alert.txt
+# Accept a regression as the new baseline (that run still alerts and exits 1):
+python -m sentinelscope https://example.com --i-am-authorized --monitor baseline.json --alert alert.txt --monitor-accept
+# SVG score badge for a README/dashboard (batch = average score):
+python -m sentinelscope https://example.com --i-am-authorized --badge badge.svg
+# Common options from a TOML config file (CLI flags override it):
+python -m sentinelscope --config sentinelscope.toml --i-am-authorized
+# Tune batch parallelism (default 4, cap 16, 1 = sequential):
+python -m sentinelscope https://example.com https://example.com/login --i-am-authorized --concurrency 2
 # Skip the DNS checks, or use a different DNS-over-HTTPS resolver:
 python -m sentinelscope https://example.com --i-am-authorized --no-dns
 python -m sentinelscope https://example.com --i-am-authorized --doh-url https://dns.google/resolve
 ```
 
+An example config (every key documented) is in
+[`examples/sentinelscope.toml`](examples/sentinelscope.toml); an example
+badge for the sample scan below is in
+[`examples/badge.svg`](examples/badge.svg).
+
 A batch scans at most `--max-urls` URLs (default 20, hard cap 100);
 duplicates are dropped, extras are skipped and counted in the summary, and
 one URL failing is recorded as an error entry without aborting the rest.
+Targets are scanned `--concurrency` at a time (default 4, hard cap 16);
+each individual scan makes several requests, so lower it for fragile
+targets or shared hosting, or use `--concurrency 1` for the old
+sequential behavior. Results keep input order either way.
 Sitemap URLs are scanned exactly as listed, including other hosts if the
 sitemap names them — check the list is in your authorized scope first.
 
@@ -112,11 +167,21 @@ code non-zero when any finding is at or above that severity, for CI
 pipelines. `--diff FILE` compares against a previous `--json` report
 (single or batch; targets matched by URL) and exits `1` on a serious
 regression as defined above; the diff is printed and embedded in the new
-JSON/HTML report. Exit codes: `0` scan completed, threshold not met, no
+JSON/HTML report. `--monitor FILE` is the stateful version for scheduled
+runs: it creates the baseline on the first run, alerts (to `--alert FILE`
+or stderr) and exits `1` only on a serious regression, updates the
+baseline only after a clean run with no errored targets, and removes a
+stale alert file on a clean run — see "Monitor mode" above. `--config
+FILE` reads the common options from TOML (flat keys mirroring the CLI
+names, e.g. `fail_on = "high"`, `concurrency = 2`, `no_dns = true`,
+`urls = [...]`); precedence is CLI flag > config > default, including
+`--tls`/`--dns`/`--cors-probe` to switch a config `no_* = true` back
+off. Exit codes: `0` scan completed, threshold not met, no
 serious regression; `1` scan or report error, a batch target failed, the
-`--fail-on` threshold was met, or `--diff` found a serious regression;
-`2` usage error, missing `--i-am-authorized`, or an unreadable/invalid
-`--diff` file (checked before scanning).
+`--fail-on` threshold was met, or `--diff`/`--monitor` found a serious
+regression; `2` usage error, missing `--i-am-authorized`, or an
+unreadable/invalid `--config`, `--diff` or `--monitor` baseline file
+(checked before scanning).
 
 `--sarif FILE` writes a SARIF 2.1.0 log: one rule per finding type, one
 result per finding located at the scanned URL, severities mapped to
@@ -192,6 +257,23 @@ Target http://127.0.0.1:8765/old  Score 72/100  Grade C  Findings 4
 - **Diff identity is (finding id, detail).** The same check firing with a
   different detail — another cookie, another URL, a changed day count —
   shows as one fixed plus one new finding rather than unchanged.
+- **Monitor alerts use the serious-regression bar.** A score drop under
+  10 points, or new medium/low findings, will not alert — that is
+  deliberate (no alert fatigue), but it means slow erosion can pass
+  unnoticed; pair it with `--fail-on` if you want an absolute floor.
+  The baseline only moves after a clean run, so after a genuine,
+  accepted change you must run `--monitor-accept` once (or delete the
+  baseline) or the alert keeps firing.
+- **The badge is a static snapshot.** It shows the score at scan time
+  (the batch average for multi-URL scans, which can hide one bad target
+  behind good ones) and does not update itself; regenerate it in CI.
+- **Config files are flat and partial.** Only the documented keys are
+  accepted, with no tables/sections and no environment-variable
+  expansion; `--config` needs Python 3.11+ for `tomllib`.
+- **Parallel scans multiply request rate.** `--concurrency 4` means up
+  to four targets each making their handful of requests at once; a
+  rate-limited or fragile target may throttle or error where a
+  sequential scan would not. Errored targets are reported, not retried.
 - **CORS reflection is tested with a single probe origin.** A server that
   reflects only some origins (e.g. any `*.example.com`) can pass this probe
   while still being too permissive.
@@ -209,7 +291,7 @@ Target http://127.0.0.1:8765/old  Score 72/100  Grade C  Findings 4
 
 ## Tests
 
-58 tests, standard library only; they run offline (several use temporary
+71 tests, standard library only; they run offline (several use temporary
 localhost servers, DNS is fully mocked, certificate parsing is tested
 against locally generated fixture certificates):
 

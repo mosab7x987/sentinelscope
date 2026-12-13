@@ -245,9 +245,9 @@ def test_scan_local_server_cors_reflection_and_flags():
     finally:
         server.shutdown(); server.server_close()
 
-def test_version_is_1_4_0():
+def test_version_is_1_5_0():
     import sentinelscope
-    assert sentinelscope.__version__ == "1.4.0"
+    assert sentinelscope.__version__ == "1.5.0"
 
 # --- v1.3.0: batch/sitemap, redirect chains, cache/compression,
 # --- --fail-on, SARIF ---
@@ -509,7 +509,7 @@ def test_sarif_structure_levels_and_rule_dedup():
     assert doc["$schema"].endswith("sarif-2.1.0.json")
     run = doc["runs"][0]
     driver = run["tool"]["driver"]
-    assert driver["name"] == "SentinelScope" and driver["version"] == "1.4.0"
+    assert driver["name"] == "SentinelScope" and driver["version"] == "1.5.0"
     rules = {r["id"]: r for r in driver["rules"]}
     assert set(rules) == {"cors-wildcard", "hsts-no-preload"}  # deduplicated
     # Highest severity seen wins for the rule default level.
@@ -1180,3 +1180,404 @@ def test_html_report_diff_section_escaping():
     assert "Diff vs previous report" in page
     assert "Serious regression" in page
     assert "<script>x</script>" not in page
+
+# --- v1.5.0: parallel batch, SVG badge, monitor mode, TOML config,
+# --- schema_version, interactive HTML ---
+
+def _fake_result(url, score=90, findings=()):
+    counts = {sev: 0 for sev in ("info", "low", "medium", "high", "critical")}
+    for f in findings:
+        counts[f["severity"]] += 1
+    grade = "A" if score >= 90 else "B" if score >= 75 else \
+        "C" if score >= 60 else "D" if score >= 40 else "F"
+    return {"schema_version": 1, "target": url, "final_url": url,
+            "redirects": [], "score": score, "grade": grade,
+            "severity_counts": counts, "scanned_at": "2026-12-13",
+            "findings": list(findings)}
+
+def test_scan_many_parallel_order_error_isolation_and_limit():
+    import threading, time
+    import sentinelscope.scanner as scanner
+    urls = [f"https://example.com/{i}" for i in range(6)]
+    state = {"active": 0, "max_active": 0}
+    lock = threading.Lock()
+    def fake_scan(url, **kwargs):
+        with lock:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        try:
+            index = int(url.rsplit("/", 1)[1])
+            time.sleep(0.05 * (6 - index))  # later URLs finish first
+            if index == 2:
+                raise ConnectionError("refused")
+            return _fake_result(url, score=50 + index)
+        finally:
+            with lock:
+                state["active"] -= 1
+    original = scanner.scan
+    scanner.scan = fake_scan
+    try:
+        batch = scanner.scan_many(urls, concurrency=3)
+    finally:
+        scanner.scan = original
+    # Input order preserved despite reversed completion order.
+    assert [r["target"] for r in batch["results"]] == urls
+    assert batch["results"][2]["error"] == "refused"  # isolated, not fatal
+    assert batch["summary"]["errors"] == 1
+    assert batch["summary"]["scanned"] == 5
+    assert batch["summary"]["concurrency"] == 3
+    assert batch["schema_version"] == 1
+    assert 2 <= state["max_active"] <= 3  # parallel, but capped
+
+def test_scan_many_sequential_and_concurrency_validation():
+    import threading, time
+    import sentinelscope.scanner as scanner
+    state = {"active": 0, "max_active": 0}
+    def fake_scan(url, **kwargs):
+        state["active"] += 1
+        state["max_active"] = max(state["max_active"], state["active"])
+        time.sleep(0.01)
+        state["active"] -= 1
+        return _fake_result(url)
+    original = scanner.scan
+    scanner.scan = fake_scan
+    try:
+        batch = scanner.scan_many(["https://a.example/", "https://b.example/"],
+                                  concurrency=1)
+        assert state["max_active"] == 1
+        assert batch["summary"]["average_score"] == 90.0
+        for bad in (0, -1, 17):
+            try:
+                scanner.scan_many(["https://a.example/"], concurrency=bad)
+                raise AssertionError(f"expected ValueError for {bad}")
+            except ValueError:
+                pass
+    finally:
+        scanner.scan = original
+
+def test_cli_concurrency_flag_passed_and_validated():
+    import io
+    from contextlib import redirect_stdout, redirect_stderr
+    import sentinelscope.cli as cli
+    captured = {}
+    def fake_scan_many(urls, **kwargs):
+        captured.update(kwargs)
+        results = [_fake_result(u) for u in urls]
+        return {"schema_version": 1, "results": results,
+                "summary": {"total": len(urls), "scanned": len(urls),
+                            "errors": 0, "truncated": 0, "limit": 20,
+                            "concurrency": kwargs["concurrency"],
+                            "average_score": 90.0, "best": None, "worst": None,
+                            "severity_totals": {},
+                            "ranking": [{"target": u, "score": 90, "grade": "A",
+                                         "findings": 0, "error": None}
+                                        for u in urls]},
+                "scanned_at": "2026-12-13"}
+    original = cli.scan_many
+    cli.scan_many = fake_scan_many
+    try:
+        def run(argv):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return cli.main(argv)
+        urls = ["https://a.example/", "https://b.example/"]
+        assert run(urls + ["--i-am-authorized", "--concurrency", "2"]) == 0
+        assert captured["concurrency"] == 2
+        assert run(urls + ["--i-am-authorized"]) == 0
+        assert captured["concurrency"] == 4  # documented default
+        for bad in ("0", "17"):
+            try:
+                run(urls + ["--i-am-authorized", "--concurrency", bad])
+                raise AssertionError(f"expected SystemExit for {bad}")
+            except SystemExit as e:
+                assert e.code == 2
+    finally:
+        cli.scan_many = original
+
+def test_badge_svg_colors_escaping_and_no_external_resources():
+    from sentinelscope.report import badge_svg, to_badge
+    expected = {"A": "#15803d", "B": "#65a30d", "C": "#ca8a04",
+                "D": "#ea580c", "F": "#b91c1c"}
+    for grade, color in expected.items():
+        svg = badge_svg(50, grade)
+        assert color in svg and f"50/100 · {grade}" in svg
+    evil = badge_svg(11, "F", label='<script>alert("x")</script>')
+    assert "<script>" not in evil and "&lt;script&gt;" in evil
+    assert 'alert("x")' not in evil  # quotes escaped in attributes too
+    for svg in (evil, badge_svg(92, "A")):
+        assert "<image" not in svg and "href" not in svg and "url(" not in svg
+        assert svg.startswith("<svg ")
+    assert "100/100" in badge_svg(150, "A")  # clamped, never >100
+    assert "no score" in badge_svg(None, None)
+    # Batch badges the average with a derived grade; all-error is grey.
+    batch = {"results": [], "summary": {"average_score": 82.5}}
+    assert "82.5/100 · B" in to_badge(batch)
+    dead = {"results": [], "summary": {"average_score": None}}
+    assert "no score" in to_badge(dead) and "#6b7280" in to_badge(dead)
+    assert "no score" in to_badge({"target": "x", "error": "refused"})
+
+def test_cli_badge_writes_svg_file(tmp_path):
+    import io
+    from contextlib import redirect_stdout, redirect_stderr
+    import sentinelscope.cli as cli
+    original = cli.scan
+    cli.scan = lambda url, **kw: _fake_result(url, score=72)
+    try:
+        path = tmp_path / "badge.svg"
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.main(["https://example.com/", "--i-am-authorized",
+                             "--badge", str(path),
+                             "--badge-label", "posture <b>"])
+        assert code == 0
+        svg = path.read_text()
+        assert "72/100 · C" in svg and "posture &lt;b&gt;" in svg
+    finally:
+        cli.scan = original
+
+def test_monitor_evaluate_and_alert_text():
+    from sentinelscope.monitor import evaluate_monitor, format_alert
+    clean = _fake_result("https://example.com/", score=90)
+    first = evaluate_monitor(None, clean)
+    assert first["first_run"] and not first["regression"]
+    assert first["update_baseline"]
+    errored = {"results": [{"target": "https://example.com/",
+                            "error": "refused", "score": None,
+                            "grade": None, "findings": []}],
+               "summary": {"average_score": None}}
+    assert not evaluate_monitor(None, errored)["update_baseline"]
+    regressed = _fake_result("https://example.com/", score=60, findings=[
+        _finding("no-https", "critical", "plain http")])
+    decision = evaluate_monitor(clean, regressed)
+    assert decision["regression"] and not decision["update_baseline"]
+    alert = format_alert(decision, regressed)
+    assert "Score 90 -> 60" in alert
+    assert "no-https" in alert and "plain http" in alert
+    assert "--monitor-accept" in alert
+    ok = evaluate_monitor(clean, _fake_result("https://example.com/", 95))
+    assert not ok["regression"] and ok["update_baseline"]
+
+def test_cli_monitor_baseline_alert_lifecycle(tmp_path):
+    import copy, io, json
+    from contextlib import redirect_stdout, redirect_stderr
+    import sentinelscope.cli as cli
+    baseline = tmp_path / "state.json"
+    alert = tmp_path / "alert.txt"
+    reports = []
+    original = cli.scan
+    cli.scan = lambda url, **kw: copy.deepcopy(reports[-1])
+    try:
+        def run(extra=()):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return cli.main(["https://example.com/", "--i-am-authorized",
+                                 "--monitor", str(baseline),
+                                 "--alert", str(alert), *extra])
+        # First run: baseline created, no alert, exit 0.
+        reports.append(_fake_result("https://example.com/", score=90))
+        assert run() == 0
+        saved = json.loads(baseline.read_text())
+        assert saved["score"] == 90 and saved["schema_version"] == 1
+        assert "monitor" not in saved and "diff" not in saved
+        assert not alert.exists()
+        # Regression: exit 1, alert written, baseline NOT updated.
+        reports.append(_fake_result("https://example.com/", score=60,
+                                    findings=[_finding("no-https", "critical")]))
+        assert run() == 1
+        assert "no-https" in alert.read_text()
+        assert json.loads(baseline.read_text())["score"] == 90
+        # Still regressed: keeps alerting against the old baseline.
+        assert run() == 1 and alert.exists()
+        # Fixed: exit 0, stale alert removed, baseline updated.
+        reports.append(_fake_result("https://example.com/", score=95))
+        assert run() == 0
+        assert not alert.exists()
+        assert json.loads(baseline.read_text())["score"] == 95
+        # Regression accepted consciously: alerts + exit 1 this run,
+        # but the baseline moves; the next identical run is clean.
+        reports.append(_fake_result("https://example.com/", score=60,
+                                    findings=[_finding("no-https", "critical")]))
+        assert run(["--monitor-accept"]) == 1
+        assert alert.exists()
+        assert json.loads(baseline.read_text())["score"] == 60
+        assert run() == 0 and not alert.exists()
+    finally:
+        cli.scan = original
+
+def test_cli_monitor_invalid_baseline_and_alert_misuse(tmp_path):
+    import io
+    from contextlib import redirect_stdout, redirect_stderr
+    import sentinelscope.cli as cli
+    baseline = tmp_path / "state.json"
+    baseline.write_text("not json")
+    calls = []
+    original = cli.scan
+    cli.scan = lambda url, **kw: calls.append(url) or _fake_result(url)
+    try:
+        def run(argv):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return cli.main(argv)
+        # Invalid baseline is refused before scanning (exit 2).
+        assert run(["https://example.com/", "--i-am-authorized",
+                    "--monitor", str(baseline)]) == 2
+        assert calls == []
+        for argv in (["https://example.com/", "--i-am-authorized",
+                      "--alert", str(tmp_path / "a.txt")],
+                     ["https://example.com/", "--i-am-authorized",
+                      "--monitor-accept"]):
+            try:
+                run(argv)
+                raise AssertionError(f"expected SystemExit for {argv}")
+            except SystemExit as e:
+                assert e.code == 2
+    finally:
+        cli.scan = original
+
+def test_config_load_valid_and_strict_validation(tmp_path):
+    from sentinelscope.config import load_config
+    good = tmp_path / "good.toml"
+    good.write_text(
+        'urls = ["https://example.com/", "https://example.com/login"]\n'
+        'fail_on = "high"\nmax_urls = 10\nconcurrency = 2\n'
+        'no_dns = true\njson = "report.json"\nbadge_label = "posture"\n')
+    config = load_config(str(good))
+    assert config["urls"][1].endswith("/login")
+    assert config["fail_on"] == "high" and config["concurrency"] == 2
+    assert config["no_dns"] is True
+    bad_cases = [
+        'unknown_key = 1\n',                 # unknown key
+        'i_am_authorized = true\n',          # deliberately not settable
+        'max_urls = true\n',                 # bool is not an int here
+        'max_urls = "20"\n',                 # wrong type
+        'max_urls = 101\n',                  # out of range
+        'concurrency = 17\n',                # out of range
+        'fail_on = "bogus"\n',               # unknown severity
+        'urls = "https://example.com/"\n',   # not a list
+        'urls = []\n',                       # empty list
+        'urls = [42]\n',                     # non-string entry
+        'no_dns = "yes"\n',                  # not a bool
+        'json = ""\n',                       # empty string
+        '[nested]\nkey = 1\n',               # tables are not supported
+        'this is not toml =\n',              # syntax error
+    ]
+    for text in bad_cases:
+        path = tmp_path / "bad.toml"
+        path.write_text(text)
+        try:
+            load_config(str(path))
+            raise AssertionError(f"expected ValueError for {text!r}")
+        except ValueError:
+            pass
+    try:
+        load_config(str(tmp_path / "missing.toml"))
+        raise AssertionError("expected ValueError for missing file")
+    except ValueError:
+        pass
+
+def test_cli_config_precedence_and_authorization(tmp_path):
+    import io, json
+    from contextlib import redirect_stdout, redirect_stderr
+    import sentinelscope.cli as cli
+    report_path = tmp_path / "out.json"
+    config_path = tmp_path / "sentinelscope.toml"
+    config_path.write_text(
+        'urls = ["https://example.com/"]\n'
+        'fail_on = "critical"\nno_dns = true\n'
+        f'json = "{report_path}"\n')
+    captured = {}
+    def fake_scan(url, **kwargs):
+        captured["url"] = url
+        captured.update(kwargs)
+        return _fake_result(url, score=80,
+                            findings=[_finding("header-x", "high")])
+    original = cli.scan
+    cli.scan = fake_scan
+    try:
+        def run(argv):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return cli.main(argv)
+        # Config supplies urls/fail_on/no_dns/json: high < critical -> 0.
+        assert run(["--config", str(config_path), "--i-am-authorized"]) == 0
+        assert captured["url"] == "https://example.com/"
+        assert captured["dns"] is False
+        assert json.loads(report_path.read_text())["schema_version"] == 1
+        # CLI overrides config: --fail-on high gates, --dns re-enables DNS.
+        assert run(["--config", str(config_path), "--i-am-authorized",
+                    "--fail-on", "high", "--dns"]) == 1
+        assert captured["dns"] is True
+        # Authorization is never taken from config: still required.
+        assert run(["--config", str(config_path)]) == 2
+        # Unreadable config: exit 2 before scanning.
+        assert run(["--config", str(tmp_path / "missing.toml"),
+                    "--i-am-authorized"]) == 2
+    finally:
+        cli.scan = original
+
+def test_schema_version_in_json_and_report_loading(tmp_path):
+    import json
+    from sentinelscope import SCHEMA_VERSION
+    from sentinelscope.report import to_json
+    from sentinelscope.report_diff import load_report_file
+    assert SCHEMA_VERSION == 1
+    doc = json.loads(to_json({"target": "https://example.com/",
+                              "findings": []}))
+    assert doc["schema_version"] == 1  # inserted for hand-built dicts
+    path = tmp_path / "report.json"
+    for payload, ok in (
+            ({"target": "https://example.com/", "findings": []}, True),
+            ({"schema_version": 1, "target": "https://example.com/",
+              "findings": []}, True),       # current
+            ({"schema_version": 2, "target": "https://example.com/",
+              "findings": []}, False),      # newer than we understand
+            ({"schema_version": "1", "target": "https://example.com/",
+              "findings": []}, False)):     # wrong type
+        path.write_text(json.dumps(payload))
+        if ok:
+            assert load_report_file(str(path))["target"].endswith(".com/")
+        else:
+            try:
+                load_report_file(str(path))
+                raise AssertionError(f"expected ValueError for {payload}")
+            except ValueError:
+                pass
+
+def test_scan_local_server_schema_version():
+    from http.server import BaseHTTPRequestHandler
+    from sentinelscope.scanner import scan
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            body = b"<html><body>ok</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+    server, base = _local_server(Handler)
+    try:
+        result = scan(base + "/", tls=False, cors_probe=False, dns=False)
+        assert result["schema_version"] == 1
+    finally:
+        server.shutdown(); server.server_close()
+
+def test_html_report_interactive_filter_search_and_escaping():
+    from sentinelscope.report import to_html
+    evil = '"><script>alert(1)</script>'
+    result = _fake_result("https://example.com/", score=40, findings=[
+        _finding("no-https", "critical", evil),
+        _finding("header-x-frame-options", "medium", "missing header"),
+        _finding("hsts-no-preload", "info", "no preload")])
+    page = to_html(result)
+    # Filter controls: search box plus a button per severity with counts.
+    assert "id=search" in page and "type=search" in page
+    for sev in ("all", "critical", "high", "medium", "low", "info"):
+        assert f"data-filter={sev}" in page
+    assert "All (3)" in page and "(1)" in page
+    # Rows carry severity + searchable text for the inline script.
+    assert "data-severity='critical'" in page
+    assert "data-severity='medium'" in page
+    assert "missing header" in page
+    assert "addEventListener" in page and "no-matches" in page
+    # Escaping everywhere, including inside data-text attributes.
+    assert evil not in page and "<script>alert(1)</script>" not in page
+    assert "&lt;script&gt;" in page
+    # Self-contained: no external scripts, stylesheets or imports.
+    assert "<script src" not in page and "<link" not in page
+    assert "@import" not in page and "url(" not in page
