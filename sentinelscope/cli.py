@@ -4,7 +4,10 @@ from .config import load_config
 from .monitor import baseline_json, evaluate_monitor, format_alert, write_atomic
 from .scanner import (scan, scan_many, fetch_sitemap, severity_at_least,
                       SEVERITY_ORDER, MAX_URLS_DEFAULT, MAX_URLS_HARD,
-                      CONCURRENCY_DEFAULT, CONCURRENCY_HARD)
+                      CONCURRENCY_DEFAULT, CONCURRENCY_HARD,
+                      TIMEOUT_DEFAULT, TIMEOUT_MAX,
+                      MAX_BODY_DEFAULT, MAX_BODY_MIN, MAX_BODY_HARD)
+from .findings import finding_confidence
 from .dns_checks import DEFAULT_DOH_URL
 from .report import to_badge, to_json, to_html, to_sarif
 from .report_diff import compare_reports, load_report_file
@@ -17,7 +20,9 @@ def _print_target(r):
     for hop in r.get("redirects", []):
         print(f"  Redirect {hop['status']}: {hop['url']} -> {hop['location']}")
     for f in r["findings"]:
-        print(f"[{f['severity'].upper():8}] {f['title']} - {f['detail']}")
+        confidence = finding_confidence(f)[0]
+        print(f"[{f['severity'].upper():8}] {f['title']} - {f['detail']} "
+              f"(confidence: {confidence})")
 
 _DIFF_PRINT_CAP = 20
 
@@ -82,6 +87,15 @@ def main(argv=None):
                     help=f"targets scanned in parallel in a batch (default "
                          f"{CONCURRENCY_DEFAULT}, 1 = sequential, hard cap "
                          f"{CONCURRENCY_HARD}); results keep input order")
+    ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+                    help=f"per-request timeout in seconds (default "
+                         f"{TIMEOUT_DEFAULT}, max {TIMEOUT_MAX}); bounds the "
+                         f"page fetch, CORS probe, exposed-file probes, TLS "
+                         f"handshake and each DNS query")
+    ap.add_argument("--max-body-bytes", type=int, default=None, metavar="N",
+                    help=f"max bytes of the main page body read and graded "
+                         f"(default {MAX_BODY_DEFAULT}, "
+                         f"{MAX_BODY_MIN}-{MAX_BODY_HARD})")
     ap.add_argument("--fail-on", choices=SEVERITY_ORDER, metavar="SEVERITY",
                     help="exit 1 if any finding is at or above this severity "
                          "(info|low|medium|high|critical), for CI gating")
@@ -147,6 +161,8 @@ def main(argv=None):
         return config.get(key, default)
 
     max_urls = pick(a.max_urls, "max_urls", MAX_URLS_DEFAULT)
+    timeout = pick(a.timeout, "timeout", TIMEOUT_DEFAULT)
+    max_body_bytes = pick(a.max_body_bytes, "max_body_bytes", MAX_BODY_DEFAULT)
     concurrency = pick(a.concurrency, "concurrency", CONCURRENCY_DEFAULT)
     fail_on = pick(a.fail_on, "fail_on")
     sitemap = pick(a.sitemap, "sitemap")
@@ -166,6 +182,11 @@ def main(argv=None):
         ap.error(f"--max-urls must be between 1 and {MAX_URLS_HARD}")
     if not 1 <= concurrency <= CONCURRENCY_HARD:
         ap.error(f"--concurrency must be between 1 and {CONCURRENCY_HARD}")
+    if not 0 < timeout <= TIMEOUT_MAX:
+        ap.error(f"--timeout must be in (0, {TIMEOUT_MAX}] seconds")
+    if not MAX_BODY_MIN <= max_body_bytes <= MAX_BODY_HARD:
+        ap.error(f"--max-body-bytes must be between {MAX_BODY_MIN} and "
+                 f"{MAX_BODY_HARD}")
     if alert_path and not monitor_path:
         ap.error("--alert only makes sense together with --monitor")
     if a.monitor_accept and not monitor_path:
@@ -190,7 +211,7 @@ def main(argv=None):
     if sitemap:
         sitemap_url = sitemap if sitemap.startswith(("http://", "https://")) else "https://" + sitemap
         try:
-            found = fetch_sitemap(sitemap_url, limit=max_urls)
+            found = fetch_sitemap(sitemap_url, limit=max_urls, timeout=timeout)
         except Exception as e:
             print(f"Error: could not fetch sitemap: {e}", file=sys.stderr)
             if not urls:
@@ -201,7 +222,8 @@ def main(argv=None):
         print(f"Sitemap {sitemap_url}: {len(found)} URL(s)")
         urls += found
     kwargs = {"tls": not no_tls, "cors_probe": not no_cors_probe,
-              "dns": not no_dns, "doh_url": doh_url}
+              "dns": not no_dns, "doh_url": doh_url,
+              "timeout": timeout, "max_body_bytes": max_body_bytes}
     batch = len(urls) > 1
     try:
         r = (scan_many(urls, max_urls=max_urls, concurrency=concurrency, **kwargs)

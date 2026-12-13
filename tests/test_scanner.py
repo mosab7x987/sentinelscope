@@ -245,9 +245,9 @@ def test_scan_local_server_cors_reflection_and_flags():
     finally:
         server.shutdown(); server.server_close()
 
-def test_version_is_1_5_0():
+def test_version_is_1_6_0():
     import sentinelscope
-    assert sentinelscope.__version__ == "1.5.0"
+    assert sentinelscope.__version__ == "1.6.0"
 
 # --- v1.3.0: batch/sitemap, redirect chains, cache/compression,
 # --- --fail-on, SARIF ---
@@ -509,7 +509,7 @@ def test_sarif_structure_levels_and_rule_dedup():
     assert doc["$schema"].endswith("sarif-2.1.0.json")
     run = doc["runs"][0]
     driver = run["tool"]["driver"]
-    assert driver["name"] == "SentinelScope" and driver["version"] == "1.5.0"
+    assert driver["name"] == "SentinelScope" and driver["version"] == "1.6.0"
     rules = {r["id"]: r for r in driver["rules"]}
     assert set(rules) == {"cors-wildcard", "hsts-no-preload"}  # deduplicated
     # Highest severity seen wins for the rule default level.
@@ -995,7 +995,7 @@ def test_scan_dns_integration_and_opt_out():
             self.end_headers(); self.wfile.write(body)
     server, base = _local_server(Handler)
     original = scanner.check_dns
-    scanner.check_dns = lambda host, endpoint=None, query=None: (
+    scanner.check_dns = lambda host, endpoint=None, query=None, timeout=None: (
         [Finding("dns-spf-missing", "No SPF record", "medium", "d", "r")],
         {"domain": "example.com", "errors": {}})
     try:

@@ -1,6 +1,6 @@
 import hashlib, html, json, re
 from . import SCHEMA_VERSION, __version__
-from .findings import SEVERITY_ORDER, grade_for_score
+from .findings import SEVERITY_ORDER, finding_confidence, grade_for_score
 
 COLORS = {"critical": "#b91c1c", "high": "#ea580c", "medium": "#ca8a04", "low": "#2563eb", "info": "#6b7280"}
 _SARIF_LEVEL = {"critical": "error", "high": "error", "medium": "warning",
@@ -49,6 +49,8 @@ def to_sarif(r):
             elif _SEV_RANK[f["severity"]] > _SEV_RANK[rule["properties"]["severity"]]:
                 rule["defaultConfiguration"]["level"] = _SARIF_LEVEL[f["severity"]]
                 rule["properties"]["severity"] = f["severity"]
+            confidence, confidence_reason, verification = \
+                finding_confidence(f)
             fingerprint = hashlib.sha256(
                 f"{f['id']}\n{target['target']}\n{f['detail']}".encode()).hexdigest()
             results.append({
@@ -59,6 +61,9 @@ def to_sarif(r):
                     "artifactLocation": {"uri": target.get("final_url") or target["target"]}}}],
                 "partialFingerprints": {"sentinelscope/v1": fingerprint},
                 "properties": {"severity": f["severity"],
+                               "confidence": confidence,
+                               "confidence_reason": confidence_reason,
+                               "verification": verification,
                                "recommendation": f["recommendation"],
                                "target": target["target"]},
             })
@@ -135,16 +140,23 @@ def to_badge(r, label="SentinelScope"):
 def _finding_rows(r):
     rows = []
     for f in r["findings"]:
+        confidence, confidence_reason, verification = finding_confidence(f)
         search_text = " ".join([f["id"], f["title"], f["detail"],
-                                f["recommendation"], f["severity"]]).lower()
+                                f["recommendation"], f["severity"],
+                                confidence]).lower()
         rows.append(
             f"<tr class=finding data-severity='{html.escape(f['severity'], quote=True)}' "
+            f"data-confidence='{html.escape(confidence, quote=True)}' "
             f"data-text=\"{html.escape(search_text, quote=True)}\">"
             f"<td><span class='sev' style='background:{COLORS[f['severity']]}'>"
-            f"{html.escape(f['severity'].upper())}</span></td>"
+            f"{html.escape(f['severity'].upper())}</span><br>"
+            f"<span class='conf'>{html.escape(confidence)}</span></td>"
             f"<td><b>{html.escape(f['title'])}</b> "
             f"<code>{html.escape(f['id'])}</code><br>{html.escape(f['detail'])}"
-            f"<br><i>{html.escape(f['recommendation'])}</i></td></tr>")
+            f"<br><i>{html.escape(f['recommendation'])}</i>"
+            f"<br><span class='conf-note'>Confidence: "
+            f"{html.escape(confidence)} — {html.escape(confidence_reason)} "
+            f"Verify: {html.escape(verification)}</span></td></tr>")
     return "".join(rows) or "<tr><td colspan=2>No findings. Excellent posture.</td></tr>"
 
 def _target_section(r):
@@ -277,7 +289,7 @@ def to_html(r):
 <title>SentinelScope Report</title>
 <style>body{{font-family:system-ui;margin:40px;background:#0f172a;color:#e2e8f0}}table{{width:100%;border-collapse:collapse}}
 td,th{{padding:12px;border-bottom:1px solid #334155;vertical-align:top;text-align:left}}.score{{font-size:64px;font-weight:800}}
-.sev{{color:#fff;padding:2px 8px;border-radius:8px;font-size:12px;font-weight:700}}
+.sev{{color:#fff;padding:2px 8px;border-radius:8px;font-size:12px;font-weight:700}}.conf{{color:#94a3b8;font-size:12px}}.conf-note{{color:#94a3b8;font-size:13px}}
 .controls{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:16px 0}}
 .controls input{{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:8px;padding:6px 10px}}
 button.filter{{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:8px;padding:6px 10px;cursor:pointer}}

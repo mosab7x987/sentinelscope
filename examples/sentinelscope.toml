@@ -9,6 +9,8 @@ urls = ["https://example.com/", "https://example.com/login"]
 
 max_urls = 20        # 1-100
 concurrency = 4      # 1-16, targets scanned in parallel (1 = sequential)
+timeout = 10         # per-request seconds, (0, 60]
+max_body_bytes = 262144  # main page body cap, 1024-16777216
 fail_on = "high"     # info|low|medium|high|critical
 
 no_tls = false

@@ -6,6 +6,8 @@ Flat keys only, mirroring the CLI option names with underscores:
     fail_on = "high"
     max_urls = 20
     concurrency = 4
+    timeout = 10
+    max_body_bytes = 262144
     no_dns = false
     json = "report.json"
 
@@ -24,7 +26,8 @@ keeps working.
 from __future__ import annotations
 
 from .findings import SEVERITY_ORDER
-from .scanner import CONCURRENCY_HARD, MAX_URLS_HARD
+from .scanner import (CONCURRENCY_HARD, MAX_BODY_HARD, MAX_BODY_MIN,
+                      MAX_URLS_HARD, TIMEOUT_MAX)
 
 try:
     import tomllib
@@ -36,6 +39,8 @@ _KEYS = {
     "urls": "urls",
     "sitemap": "str",
     "max_urls": ("int", 1, MAX_URLS_HARD),
+    "timeout": "timeout",
+    "max_body_bytes": ("int", MAX_BODY_MIN, MAX_BODY_HARD),
     "concurrency": ("int", 1, CONCURRENCY_HARD),
     "fail_on": "severity",
     "html": "str",
@@ -68,6 +73,12 @@ def _validate(path, key, value):
     elif kind == "bool":
         if not isinstance(value, bool):
             raise ValueError(f"{where} must be true or false")
+    elif kind == "timeout":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{where} must be a number of seconds")
+        if not 0 < value <= TIMEOUT_MAX:
+            raise ValueError(f"{where} must be in (0, {TIMEOUT_MAX}] "
+                             f"seconds, got {value}")
     elif kind == "severity":
         if value not in SEVERITY_ORDER:
             raise ValueError(f"{where} must be one of "

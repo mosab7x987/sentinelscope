@@ -1,6 +1,6 @@
 """Core checks. Standard library only. Authorized targets only."""
 from __future__ import annotations
-import gzip, json, re, socket, ssl, urllib.request, urllib.error, zlib
+import json, re, socket, ssl, urllib.request, urllib.error, zlib
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -16,26 +16,111 @@ from .findings import Finding, SEV_SCORE, SEVERITY_ORDER, grade_for_score  # re-
 # arbitrary origins in Access-Control-Allow-Origin. It never resolves.
 PROBE_ORIGIN = "https://sentinelscope-probe.example"
 
+# --- Resource limits -------------------------------------------------------
+# Every network read is bounded; nothing is fetched without a timeout
+# and a byte cap. Defaults and hard caps (see README "Resource limits"):
+#   timeout          per-request seconds, --timeout / config `timeout`
+#   max_body_bytes   main page body cap, --max-body-bytes / config key
+#   max_urls         batch size, --max-urls (hard cap MAX_URLS_HARD)
+#   concurrency      parallel targets, --concurrency (hard cap below)
+# Fixed caps that are deliberately not configurable: the CORS probe and
+# exposed-file probes read at most SMALL_BODY_MAX bytes (only headers /
+# a content sniff are needed), a sitemap download at most
+# SITEMAP_MAX_BYTES and its gzip expansion at most
+# SITEMAP_DECOMPRESSED_MAX, a DoH answer at most 256 KiB (dns_checks),
+# redirect chains stop after MAX_REDIRECTS hops, and HTML findings are
+# capped so a pathological page cannot produce an unbounded report.
+TIMEOUT_DEFAULT = 10
+TIMEOUT_MAX = 60            # per-request timeout ceiling, seconds
+MAX_BODY_DEFAULT = 262144   # 256 KiB of the main page body
+MAX_BODY_MIN = 1024
+MAX_BODY_HARD = 16777216    # 16 MiB ceiling for --max-body-bytes
+SMALL_BODY_MAX = 65536      # CORS probe / exposed-file probe body cap
+SITEMAP_MAX_BYTES = 2097152         # 2 MiB sitemap download cap
+SITEMAP_DECOMPRESSED_MAX = 16777216  # 16 MiB gzip expansion cap
+MAX_HTML_RESOURCES = 10000  # subresource tags examined per page
+MAX_HTML_FINDINGS = 200     # distinct HTML findings listed per page
+
+
+def _validate_limits(timeout, max_body_bytes):
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
+            or not 0 < timeout <= TIMEOUT_MAX:
+        raise ValueError(f"timeout must be a number of seconds in "
+                         f"(0, {TIMEOUT_MAX}], got {timeout!r}")
+    if isinstance(max_body_bytes, bool) \
+            or not isinstance(max_body_bytes, int) \
+            or not MAX_BODY_MIN <= max_body_bytes <= MAX_BODY_HARD:
+        raise ValueError(f"max_body_bytes must be an integer between "
+                         f"{MAX_BODY_MIN} and {MAX_BODY_HARD}, "
+                         f"got {max_body_bytes!r}")
+
+
+def _header_text(value):
+    """Coerce a header value to text. Network headers are always str;
+    this only hardens the library API against None/bytes/numbers."""
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("latin-1", "replace")
+    return value if isinstance(value, str) else str(value)
+
+
+# Headers whose repeated occurrences are NOT comma-joined:
+# - set-cookie: each occurrence is a separate cookie (list).
+# - content-security-policy / -report-only: each occurrence is a
+#   separate policy and browsers enforce all of them (list; check_csp
+#   grades the intersection).
+# - strict-transport-security: RFC 6797 says a UA processes only the
+#   first STS header field, so the first occurrence wins.
+_LIST_HEADERS = {"set-cookie", "content-security-policy",
+                 "content-security-policy-report-only"}
+_FIRST_WINS_HEADERS = {"strict-transport-security"}
+
+
 def _normalize_headers(headers):
-    """Lowercase header names; keep every Set-Cookie value as a list."""
-    out = {}
+    """Lowercase header names and resolve repeated headers.
+
+    Accepts a dict (a list value means the header occurred repeatedly)
+    or an email.message.Message from a real response (items() yields
+    every occurrence). Repeated fields are comma-joined per HTTP field
+    combination rules, except the headers in _LIST_HEADERS (kept as a
+    list) and _FIRST_WINS_HEADERS (first occurrence wins). A single
+    occurrence stays a plain string, so existing callers are unchanged.
+    """
+    occurrences = {}
     items = headers.items() if hasattr(headers, "items") else []
     for key, value in items:
-        name = key.lower()
-        if name == "set-cookie":
-            if isinstance(value, list):
-                out.setdefault(name, []).extend(value)
-            else:
-                out.setdefault(name, []).append(value)
-        else:
-            out[name] = value
-    # email.message.Message keeps duplicates accessible via get_all.
+        name = _header_text(key).strip().lower()
+        if not name:
+            continue
+        values = value if isinstance(value, (list, tuple)) else [value]
+        occurrences.setdefault(name, []).extend(_header_text(v) for v in values)
+    # email.message.Message keeps duplicates accessible via get_all;
+    # items() already yielded them, but prefer get_all for Set-Cookie
+    # so folded/continued values match what the parser saw.
     get_all = getattr(headers, "get_all", None)
     if get_all is not None:
         cookies = get_all("Set-Cookie") or []
         if cookies:
-            out["set-cookie"] = list(cookies)
+            occurrences["set-cookie"] = [_header_text(c) for c in cookies]
+    out = {}
+    for name, values in occurrences.items():
+        if name in _LIST_HEADERS:
+            out[name] = values if len(values) > 1 else values[0]
+        elif name in _FIRST_WINS_HEADERS:
+            out[name] = values[0]
+        else:
+            out[name] = ", ".join(values)
     return out
+
+
+def _header_values(headers, name):
+    """All values of a possibly-list header, as a list of strings."""
+    value = headers.get(name)
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
 
 MAX_REDIRECTS = 10       # hard stop while following a chain
 LONG_CHAIN = 5           # more hops than this is reported (low)
@@ -76,9 +161,10 @@ def _request_once(url, timeout, extra_headers, max_bytes):
     except urllib.error.HTTPError as e:
         status, raw_headers, body = e.code, e.headers, e.read(max_bytes)
     normalized = _normalize_headers(raw_headers)
-    return status, normalized, _decompress(body, normalized, max(max_bytes, 262144))
+    return status, normalized, _decompress(body, normalized, max_bytes)
 
-def fetch_with_redirects(url, timeout=10, extra_headers=None, max_bytes=65536):
+def fetch_with_redirects(url, timeout=TIMEOUT_DEFAULT, extra_headers=None,
+                         max_bytes=SMALL_BODY_MAX):
     """GET following redirects manually so the chain can be reported.
     Returns (status, headers, body, chain, final_url); chain is a list of
     {"url", "status", "location"} hops. Stops at MAX_REDIRECTS hops, on a
@@ -96,7 +182,8 @@ def fetch_with_redirects(url, timeout=10, extra_headers=None, max_bytes=65536):
             return status, headers, body, chain, current
         visited.append(nxt); current = nxt
 
-def fetch(url, timeout=10, extra_headers=None, max_bytes=65536):
+def fetch(url, timeout=TIMEOUT_DEFAULT, extra_headers=None,
+          max_bytes=SMALL_BODY_MAX):
     status, headers, body, _chain, _final = fetch_with_redirects(
         url, timeout=timeout, extra_headers=extra_headers, max_bytes=max_bytes)
     return status, headers, body
@@ -107,7 +194,10 @@ def evaluate_redirects(chain):
     out = []
     if not chain:
         return out
-    hops = [(h["url"], urljoin(h["url"], h["location"])) for h in chain]
+    hops = [(h["url"], urljoin(h["url"], h["location"])) for h in chain
+            if isinstance(h, dict) and h.get("url") and h.get("location")]
+    if not hops:
+        return out
     downgrades = [f"{src} -> {dst}" for src, dst in hops
                   if urlparse(src).scheme == "https" and urlparse(dst).scheme == "http"]
     if downgrades:
@@ -139,8 +229,12 @@ def check_headers(headers):
     """Presence of the core headers. Values are graded by check_csp(),
     check_hsts() and check_policy_headers()."""
     h = _normalize_headers(headers); out = []
-    csp = h.get("content-security-policy", "")
-    has_frame_ancestors = "frame-ancestors" in csp.lower()
+    # A frame-ancestors directive only counts with a non-empty source
+    # list in an enforcing policy; "frame-ancestors;" alone (or the
+    # words inside another directive's value) restricts nothing.
+    has_frame_ancestors = any(
+        parse_csp(policy).get("frame-ancestors")
+        for policy in _header_values(h, "content-security-policy"))
     rules = [
         ("strict-transport-security", "HSTS missing", "high", "Add Strict-Transport-Security: max-age=31536000; includeSubDomains"),
         ("content-security-policy", "Content-Security-Policy missing", "high", "Add a restrictive CSP to mitigate XSS and injection."),
@@ -171,68 +265,107 @@ def parse_csp(value):
     return directives
 
 def check_csp(headers):
-    """Grade the CSP value. A missing CSP is reported by check_headers()."""
+    """Grade the CSP value(s). A missing CSP is reported by check_headers().
+
+    Repeated Content-Security-Policy headers are separate policies and
+    browsers enforce all of them, so a weakness is only effective when
+    every policy allows it: an 'unsafe-inline' in one policy that a
+    second policy blocks is not flagged, and a directive missing from
+    one policy but restricted by another is not flagged either. With a
+    single policy this reduces to the plain per-directive grading.
+    """
     h = _normalize_headers(headers); out = []
-    if "content-security-policy" not in h:
-        if "content-security-policy-report-only" in h:
+    policies = _header_values(h, "content-security-policy")
+    if not policies:
+        if _header_values(h, "content-security-policy-report-only"):
             out.append(Finding("csp-report-only", "CSP is report-only (not enforced)", "low",
                                "Only Content-Security-Policy-Report-Only is present; violations are reported, not blocked.",
                                "Enforce the policy with Content-Security-Policy once reports are clean."))
         return out
-    d = parse_csp(h["content-security-policy"])
-    # Fetch directives fall back to default-src; base-uri/frame-ancestors do not.
-    script = d.get("script-src", d.get("default-src"))
-    style = d.get("style-src", d.get("default-src"))
-    obj = d.get("object-src", d.get("default-src"))
-    if script is not None:
-        # Browsers ignore 'unsafe-inline' when a nonce/hash is present.
-        mitigated = any(s.startswith(("'nonce-", "'sha256-", "'sha384-", "'sha512-"))
-                        or s == "'strict-dynamic'" for s in script)
-        if "'unsafe-inline'" in script and not mitigated:
+    parsed = [parse_csp(policy) for policy in policies]
+
+    def effective(directive, fallback=True):
+        """Per-policy effective source lists; None = unrestricted there."""
+        lists = []
+        for d in parsed:
+            if directive in d:
+                lists.append(d[directive])
+            elif fallback and "default-src" in d:
+                lists.append(d["default-src"])
+            else:
+                lists.append(None)
+        return lists
+
+    def allowed_everywhere(directive, token, fallback=True):
+        """True when `token` is usable under every policy (a policy that
+        does not restrict the directive at all allows everything)."""
+        return all(sources is None or token in sources
+                   for sources in effective(directive, fallback))
+
+    def restricted_somewhere(directive, fallback=True):
+        return any(sources is not None
+                   for sources in effective(directive, fallback))
+
+    script_lists = effective("script-src")
+    if restricted_somewhere("script-src"):
+        # Browsers ignore 'unsafe-inline' in a policy that carries a
+        # nonce/hash/'strict-dynamic'; inline script is only effective
+        # when every policy allows it unmitigated.
+        def inline_allowed(sources):
+            if sources is None:
+                return True
+            mitigated = any(src.startswith(("'nonce-", "'sha256-", "'sha384-",
+                                            "'sha512-"))
+                            or src == "'strict-dynamic'" for src in sources)
+            return "'unsafe-inline'" in sources and not mitigated
+        if all(inline_allowed(sources) for sources in script_lists):
             out.append(Finding("csp-unsafe-inline-script", "CSP allows inline scripts", "high",
                                "script sources include 'unsafe-inline', which largely defeats CSP XSS protection.",
                                "Remove 'unsafe-inline'; use nonces or hashes for inline scripts."))
-        if "'unsafe-eval'" in script:
+        if allowed_everywhere("script-src", "'unsafe-eval'"):
             out.append(Finding("csp-unsafe-eval", "CSP allows eval()", "high",
                                "script sources include 'unsafe-eval'.",
                                "Remove 'unsafe-eval' and refactor eval-like code."))
-        if "*" in script:
+        if allowed_everywhere("script-src", "*"):
             out.append(Finding("csp-wildcard-script", "CSP allows scripts from any origin", "high",
                                "script sources include the * wildcard.",
                                "Allowlist specific trusted script origins instead of *."))
-        elif "https:" in script or "http:" in script:
+        elif allowed_everywhere("script-src", "https:") or \
+                allowed_everywhere("script-src", "http:"):
             out.append(Finding("csp-scheme-script", "CSP allows scripts from any site over a scheme", "medium",
                                "script sources include a bare https:/http: scheme source.",
                                "Allowlist specific trusted script origins instead of a scheme."))
-        if "data:" in script:
+        if allowed_everywhere("script-src", "data:"):
             out.append(Finding("csp-data-script", "CSP allows data: scripts", "medium",
                                "script sources include data:, usable to inject script payloads.",
                                "Remove data: from script sources."))
-    if style is not None and "'unsafe-inline'" in style:
+    if allowed_everywhere("style-src", "'unsafe-inline'") and \
+            restricted_somewhere("style-src"):
         out.append(Finding("csp-unsafe-inline-style", "CSP allows inline styles", "low",
                            "style sources include 'unsafe-inline'.",
                            "Prefer nonces/hashes or external stylesheets."))
-    if "default-src" not in d:
+    if not any("default-src" in d for d in parsed):
         out.append(Finding("csp-no-default-src", "CSP has no default-src", "medium",
                            "Directives not listed explicitly are unrestricted without a default-src fallback.",
                            "Add a restrictive default-src, e.g. default-src 'self'."))
-    if obj is None:
+    if not restricted_somewhere("object-src"):
         out.append(Finding("csp-no-object-src", "CSP does not restrict object-src", "medium",
                            "Neither object-src nor default-src is set, so plugins/objects are unrestricted.",
                            "Add object-src 'none' unless plugins are required."))
-    elif "*" in obj:
+    elif allowed_everywhere("object-src", "*"):
         out.append(Finding("csp-wildcard-object", "CSP allows objects from any origin", "medium",
                            "Effective object-src includes the * wildcard.",
                            "Set object-src 'none' unless plugins are required."))
-    if "base-uri" not in d:
+    if not restricted_somewhere("base-uri", fallback=False):
         out.append(Finding("csp-no-base-uri", "CSP has no base-uri", "low",
                            "Without base-uri an injected <base> tag can redirect relative URLs.",
                            "Add base-uri 'self' (or 'none')."))
-    elif "*" in d["base-uri"]:
+    elif allowed_everywhere("base-uri", "*", fallback=False):
         out.append(Finding("csp-wildcard-base-uri", "CSP base-uri allows any origin", "medium",
                            "base-uri includes the * wildcard.",
                            "Restrict base-uri to 'self' or 'none'."))
-    if "*" in d.get("frame-ancestors", []):
+    if restricted_somewhere("frame-ancestors", fallback=False) and \
+            allowed_everywhere("frame-ancestors", "*", fallback=False):
         out.append(Finding("csp-wildcard-frame-ancestors", "CSP allows framing by any site", "high",
                            "frame-ancestors includes the * wildcard, so clickjacking protection is void.",
                            "Restrict frame-ancestors to 'none' or trusted origins."))
@@ -359,19 +492,38 @@ def check_policy_headers(headers):
 
 def check_cookies(headers):
     h = _normalize_headers(headers); out = []
-    raw = h.get("set-cookie", [])
-    cookies = raw if isinstance(raw, list) else [raw]
-    for cookie in cookies:
-        if not cookie:
+    for cookie in _header_values(h, "set-cookie"):
+        if not cookie.strip():
             continue
         parts = cookie.split(";")
         name = parts[0].split("=", 1)[0].strip() or "cookie"
-        attrs = {part.split("=", 1)[0].strip().lower() for part in parts[1:]}
+        attrs = {}
+        for part in parts[1:]:
+            attr, _, value = part.partition("=")
+            attr = attr.strip().lower()
+            if attr and attr not in attrs:  # first occurrence wins
+                attrs[attr] = value.strip()
         for flag, sev in [("secure", "high"), ("httponly", "medium"), ("samesite", "medium")]:
             if flag not in attrs:
                 out.append(Finding(f"cookie-{flag}", f"Cookie missing {flag}", sev,
                                    f"Cookie '{name}' lacks the {flag} attribute.",
                                    f"Set the {flag} attribute on session cookies."))
+        samesite = attrs.get("samesite")
+        if samesite is not None:
+            value = samesite.lower()
+            if value not in ("strict", "lax", "none"):
+                out.append(Finding("cookie-samesite-invalid",
+                                   "Cookie SameSite value not recognized", "low",
+                                   f"Cookie '{name}' has SameSite={samesite or '(empty)'}; "
+                                   "browsers treat an invalid value as Lax, which may not be what was intended.",
+                                   "Set SameSite to Strict, Lax or None explicitly."))
+            elif value == "none" and "secure" not in attrs:
+                out.append(Finding("cookie-samesite-none-insecure",
+                                   "Cookie SameSite=None without Secure", "medium",
+                                   f"Cookie '{name}' sets SameSite=None without Secure; "
+                                   "browsers reject such cookies, so cross-site use silently breaks "
+                                   "and the cookie may be dropped entirely.",
+                                   "Add Secure alongside SameSite=None, or use SameSite=Lax/Strict."))
     return out
 
 def check_cors(headers, probe_origin=None):
@@ -450,7 +602,7 @@ def evaluate_tls(version, cert, cipher=None, now=None):
                            "Use a publicly trusted certificate for public sites."))
     return out
 
-def check_tls(host, port=443, timeout=10):
+def check_tls(host, port=443, timeout=TIMEOUT_DEFAULT):
     """Handshake plus leaf-certificate analysis. The handshake verifies the
     chain and hostname against the system trust store; on top of that the
     leaf DER is parsed for SANs, issuer, validity window, signature
@@ -504,7 +656,7 @@ class _ResourceParser(HTMLParser):
         if attr is None:
             return
         values = dict(attrs)
-        if values.get(attr):
+        if values.get(attr) and len(self.resources) < MAX_HTML_RESOURCES:
             self.resources.append((tag, values[attr], values.get("integrity"),
                                    (values.get("rel") or "").lower()))
 
@@ -526,6 +678,7 @@ def check_html(body, page_url):
     except Exception:
         pass  # grade whatever was collected before the parse error
     page = urlparse(page_url); out = []; seen = set()
+    truncated = False
     for tag, url, integrity, rel in parser.resources:
         if url.strip().lower().startswith(("data:", "blob:", "javascript:", "#", "mailto:", "tel:")):
             continue
@@ -534,9 +687,15 @@ def check_html(body, page_url):
         if parsed.scheme not in ("http", "https"):
             continue
         def add(finding):
+            nonlocal truncated
             key = (finding.id, absolute)
-            if key not in seen:
-                seen.add(key); out.append(finding)
+            if key in seen:
+                return
+            seen.add(key)
+            if len(out) >= MAX_HTML_FINDINGS:
+                truncated = True
+                return
+            out.append(finding)
         if page.scheme == "https" and parsed.scheme == "http":
             active = tag in _ACTIVE_TAGS
             add(Finding("mixed-content-active" if active else "mixed-content-passive",
@@ -558,6 +717,13 @@ def check_html(body, page_url):
                 add(Finding("sri-malformed", "Subresource Integrity value looks malformed", "low",
                             f"<{tag}> {absolute} integrity=\"{integrity}\" is not a sha256/384/512 hash; browsers may block the resource.",
                             "Use a valid integrity hash computed from the exact file bytes."))
+    if truncated:
+        out.append(Finding("html-findings-truncated",
+                           "HTML findings truncated", "info",
+                           f"More than {MAX_HTML_FINDINGS} distinct HTML findings; "
+                           "the rest were not listed. The page references very many "
+                           "insecure or unpinned subresources.",
+                           "Fix the listed subresources and re-scan to see the remainder."))
     return out
 
 def _looks_like_exposed(path, body, headers):
@@ -568,8 +734,10 @@ def _looks_like_exposed(path, body, headers):
     low = text.lower()
     is_html = low.lstrip().startswith(("<!doctype", "<html"))
     if path == "/.env":
-        return not is_html and any("=" in line and not line.strip().startswith("#")
-                                   for line in text.splitlines())
+        # A KEY=value line, not just any "=" in prose or a comment.
+        return not is_html and any(
+            re.match(r"\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_.]*\s*=", line)
+            for line in text.splitlines())
     if path == "/.git/config":
         return "[core]" in low or "repositoryformatversion" in low
     if path == "/.git/HEAD":
@@ -582,12 +750,13 @@ def _looks_like_exposed(path, body, headers):
         return "server status" in low or "server version" in low
     return not is_html
 
-def check_paths(base):
+def check_paths(base, timeout=6):
     out = []
     for path, sev in [("/.env", "critical"), ("/.git/config", "critical"), ("/.git/HEAD", "high"),
                       ("/backup.zip", "high"), ("/phpinfo.php", "high"), ("/server-status", "medium")]:
         try:
-            status, headers, body = fetch(base + path, timeout=6)
+            status, headers, body = fetch(base + path, timeout=timeout,
+                                          max_bytes=SMALL_BODY_MAX)
             if status == 200 and _looks_like_exposed(path, body, headers):
                 out.append(Finding(f"exposed{path}", f"Sensitive file exposed: {path}", sev,
                                    f"{path} returned HTTP 200 with matching content.", "Block public access and rotate any leaked secrets."))
@@ -665,18 +834,32 @@ CONCURRENCY_DEFAULT = 4   # targets scanned in parallel by default
 CONCURRENCY_HARD = 16     # a batch never runs more scans at once than this
 MAX_CHILD_SITEMAPS = 5    # sitemap-index children followed
 
+def _gunzip_capped(data, cap):
+    """Gzip-decompress at most `cap` bytes; None when the expansion
+    exceeds the cap or the stream is corrupt (a small sitemap.gz must
+    not expand without bound)."""
+    try:
+        out = zlib.decompressobj(31).decompress(data, cap + 1)
+    except zlib.error:
+        return None
+    return out if len(out) <= cap else None
+
+
 def parse_sitemap(data):
     """Extract <loc> URLs from sitemap XML (urlset or sitemapindex),
     namespace-agnostic. Returns [] for unparseable input. Gzipped input
-    is accepted."""
+    is accepted, with its expansion capped at SITEMAP_DECOMPRESSED_MAX;
+    input that expands past the cap is refused, not truncated."""
+    if not isinstance(data, (bytes, bytearray)):
+        return []
+    data = bytes(data)
     if data[:2] == b"\x1f\x8b":
-        try:
-            data = gzip.decompress(data)
-        except (OSError, EOFError):
+        data = _gunzip_capped(data, SITEMAP_DECOMPRESSED_MAX)
+        if data is None:
             return []
     try:
         root = ET.fromstring(data)
-    except ET.ParseError:
+    except (ET.ParseError, ValueError):
         return []
     locs = []
     for element in root.iter():
@@ -686,28 +869,30 @@ def parse_sitemap(data):
                 locs.append(loc)
     return locs
 
-def fetch_sitemap(url, limit=MAX_URLS_DEFAULT, timeout=10):
+def fetch_sitemap(url, limit=MAX_URLS_DEFAULT, timeout=TIMEOUT_DEFAULT):
     """Fetch a sitemap and return up to `limit` page URLs. A sitemap index
     is followed one level (at most MAX_CHILD_SITEMAPS children). URLs are
     returned as listed, including other hosts — the caller is responsible
-    for only scanning what they are authorized to test."""
-    _status, _headers, body = fetch(url, timeout=timeout, max_bytes=2097152)
+    for only scanning what they are authorized to test. Downloads are
+    capped at SITEMAP_MAX_BYTES; a malformed sitemap yields []."""
+    _status, _headers, body = fetch(url, timeout=timeout,
+                                    max_bytes=SITEMAP_MAX_BYTES)
     raw = body
     if raw[:2] == b"\x1f\x8b":
-        try:
-            raw = gzip.decompress(raw)
-        except (OSError, EOFError):
+        raw = _gunzip_capped(raw, SITEMAP_DECOMPRESSED_MAX)
+        if raw is None:
             return []
     try:
         root_tag = ET.fromstring(raw).tag.rsplit("}", 1)[-1]
-    except ET.ParseError:
+    except (ET.ParseError, ValueError):
         return []
     if root_tag != "sitemapindex":
         return parse_sitemap(body)[:limit]
     pages = []
     for child in parse_sitemap(body)[:MAX_CHILD_SITEMAPS]:
         try:
-            _s, _h, child_body = fetch(child, timeout=timeout, max_bytes=2097152)
+            _s, _h, child_body = fetch(child, timeout=timeout,
+                                       max_bytes=SITEMAP_MAX_BYTES)
             pages += parse_sitemap(child_body)
         except Exception:
             continue  # one broken child sitemap must not sink the rest
@@ -726,7 +911,8 @@ def severity_at_least(findings, threshold):
 
 def scan_many(urls, max_urls=MAX_URLS_DEFAULT, concurrency=CONCURRENCY_DEFAULT,
               tls=True, cors_probe=True, dns=True, doh_url=DEFAULT_DOH_URL,
-              dns_query=None):
+              dns_query=None, timeout=TIMEOUT_DEFAULT,
+              max_body_bytes=MAX_BODY_DEFAULT):
     """Scan several URLs, up to `concurrency` of them in parallel
     (1 = sequential; hard cap CONCURRENCY_HARD). Duplicates are dropped,
     at most max_urls (clamped to MAX_URLS_HARD) are scanned and the rest
@@ -738,6 +924,7 @@ def scan_many(urls, max_urls=MAX_URLS_DEFAULT, concurrency=CONCURRENCY_DEFAULT,
         raise ValueError("max_urls must be at least 1")
     if not 1 <= concurrency <= CONCURRENCY_HARD:
         raise ValueError(f"concurrency must be between 1 and {CONCURRENCY_HARD}")
+    _validate_limits(timeout, max_body_bytes)
     limit = min(max_urls, MAX_URLS_HARD)
     unique = list(dict.fromkeys(urls))
     selected, truncated = unique[:limit], len(unique) - min(len(unique), limit)
@@ -745,7 +932,8 @@ def scan_many(urls, max_urls=MAX_URLS_DEFAULT, concurrency=CONCURRENCY_DEFAULT,
     def scan_one(url):
         try:
             return scan(url, tls=tls, cors_probe=cors_probe, dns=dns,
-                        doh_url=doh_url, dns_query=dns_query)
+                        doh_url=doh_url, dns_query=dns_query,
+                        timeout=timeout, max_body_bytes=max_body_bytes)
         except Exception as e:
             return {"target": url, "error": str(e), "score": None,
                     "grade": None, "findings": []}
@@ -785,15 +973,21 @@ def scan_many(urls, max_urls=MAX_URLS_DEFAULT, concurrency=CONCURRENCY_DEFAULT,
             "scanned_at": datetime.now(timezone.utc).isoformat()}
 
 def scan(url, tls=True, cors_probe=True, dns=True, doh_url=DEFAULT_DOH_URL,
-         dns_query=None):
+         dns_query=None, timeout=TIMEOUT_DEFAULT,
+         max_body_bytes=MAX_BODY_DEFAULT):
     """Scan one page. tls=False skips the TLS handshake check;
     cors_probe=False skips the extra GET carrying a probe Origin header;
     dns=False skips the SPF/DMARC/CAA DNS-over-HTTPS checks (doh_url
     chooses the resolver, dns_query injects a query callable for tests).
-    DNS checks are skipped automatically for IP-literal/localhost hosts."""
+    DNS checks are skipped automatically for IP-literal/localhost hosts.
+    `timeout` bounds every individual request (page, CORS probe,
+    exposed-file probes, TLS handshake, each DoH query);
+    `max_body_bytes` caps the main page body that is read and graded."""
+    _validate_limits(timeout, max_body_bytes)
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
-    status, headers, body, chain, final_url = fetch_with_redirects(url, max_bytes=262144)
+    status, headers, body, chain, final_url = fetch_with_redirects(
+        url, timeout=timeout, max_bytes=max_body_bytes)
     p = urlparse(final_url); base = f"{p.scheme}://{p.netloc}"
     findings = (evaluate_redirects(chain)
                 + check_headers(headers) + check_csp(headers) + check_hsts(headers)
@@ -802,7 +996,9 @@ def scan(url, tls=True, cors_probe=True, dns=True, doh_url=DEFAULT_DOH_URL,
                 + check_html(body, final_url))
     if cors_probe:
         try:
-            _, probe_headers, _ = fetch(url, extra_headers={"Origin": PROBE_ORIGIN})
+            _, probe_headers, _ = fetch(url, timeout=timeout,
+                                        extra_headers={"Origin": PROBE_ORIGIN},
+                                        max_bytes=SMALL_BODY_MAX)
             findings += check_cors(probe_headers, probe_origin=PROBE_ORIGIN)
         except Exception:
             findings += check_cors(headers)
@@ -811,15 +1007,16 @@ def scan(url, tls=True, cors_probe=True, dns=True, doh_url=DEFAULT_DOH_URL,
     tls_info = {}
     if p.scheme == "https":
         if tls:
-            f, tls_info = check_tls(p.hostname, p.port or 443); findings += f
+            f, tls_info = check_tls(p.hostname, p.port or 443,
+                                    timeout=timeout); findings += f
     elif not any(f.id == "redirect-https-downgrade" for f in findings):
         # An http URL that upgraded to https never lands here; an https URL
         # downgraded to http is already reported by evaluate_redirects().
         findings.append(Finding("no-https", "Site served over plain HTTP", "critical", final_url, "Redirect all traffic to HTTPS."))
-    findings += check_paths(base)
+    findings += check_paths(base, timeout=timeout)
     if dns:
         dns_findings, dns_info = check_dns(p.hostname, endpoint=doh_url,
-                                           query=dns_query)
+                                           query=dns_query, timeout=timeout)
         findings += dns_findings
     else:
         dns_info = {"skipped": "disabled (--no-dns)"}

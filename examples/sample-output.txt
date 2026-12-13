@@ -3,8 +3,8 @@
 # no Cache-Control and no compression. Not a real site.
 $ python -m sentinelscope http://127.0.0.1:8765/old --i-am-authorized --no-cors-probe
 Target http://127.0.0.1:8765/old  Score 72/100  Grade C  Findings 4
-  Redirect 301: http://127.0.0.1:8765/old -> http://127.0.0.1:8765/login
-[LOW     ] Server banner disclosed - BaseHTTP/0.6 Python/3.12.3
-[INFO    ] No Cache-Control on an apparently sensitive response - Response sets a cookie or is on a login/account-like path, but sends no Cache-Control; shared caches and browsers fall back to heuristics.
-[INFO    ] Compressible response sent uncompressed - text/html body of 1362 bytes with no Content-Encoding, although the request advertised gzip/deflate.
-[CRITICAL] Site served over plain HTTP - http://127.0.0.1:8765/login
+  Redirect 301: http://127.0.0.1:8765/old -> http://127.0.0.1:8765/login (confidence: confirmed)
+[LOW     ] Server banner disclosed - BaseHTTP/0.6 Python/3.12.3 (confidence: confirmed)
+[INFO    ] No Cache-Control on an apparently sensitive response - Response sets a cookie or is on a login/account-like path, but sends no Cache-Control; shared caches and browsers fall back to heuristics. (confidence: needs-review)
+[INFO    ] Compressible response sent uncompressed - text/html body of 1362 bytes with no Content-Encoding, although the request advertised gzip/deflate. (confidence: needs-review)
+[CRITICAL] Site served over plain HTTP - http://127.0.0.1:8765/login (confidence: confirmed)

@@ -18,6 +18,79 @@ monitor a site against a saved baseline and alert only on regression
 (`--monitor`), take its common options from a TOML config file (`--config`),
 and check the domain's SPF/DMARC/CAA DNS records.
 
+## When to use it — and when not to
+
+Use SentinelScope when you want a fast, dependency-free check of a
+site's *security configuration posture*: security headers and their
+values, CSP/HSTS quality, cookie flags, CORS, TLS and certificate
+basics, SPF/DMARC/CAA, exposed sensitive files, and redirect hygiene —
+with a score you can gate CI on, diff against last week, or monitor
+for regressions. It runs anywhere Python 3.10+ runs, with no
+dependencies to audit.
+
+Do **not** use it as a vulnerability scanner. It does not crawl
+authenticated areas, execute JavaScript, fuzz inputs, test
+authorization, or prove exploitability. A clean grade means the
+configuration it can see looks sound; it is not proof the site is
+secure, and a finding is a configuration observation (with a
+confidence level, below), not a confirmed vulnerability. For deep
+testing use a real DAST/manual review alongside it.
+
+## Quick start
+
+```bash
+git clone https://github.com/mosab7x987/sentinelscope
+cd sentinelscope
+python -m sentinelscope https://example.com --i-am-authorized
+python -m sentinelscope https://example.com --i-am-authorized --html report.html --json report.json
+```
+
+No dependencies; Python 3.10+ standard library only (the TOML
+`--config` file needs 3.11+). Full option list under
+[Usage](#usage) below.
+
+## CI example
+
+Fail the build on high-or-worse findings, keep a SARIF report for the
+code-scanning dashboard, and catch regressions against the previous
+run's JSON:
+
+```bash
+python -m sentinelscope https://example.com --i-am-authorized \
+  --fail-on high --sarif report.sarif \
+  --diff previous-report.json --json report.json
+```
+
+Exit code is `1` when the `--fail-on` threshold is met or `--diff`
+finds a serious regression, `2` on usage/config errors, `0`
+otherwise. For scheduled runs, `--monitor baseline.json --alert
+alert.txt` alerts only on regression instead of failing on absolute
+severity.
+
+## Responsible use
+
+Only scan systems you own or have explicit written permission to
+test; `--i-am-authorized` is required on every run and cannot be set
+in a config file. A scan makes a handful of GET requests per URL
+(page, one CORS probe, exposed-file paths, one TLS handshake, three
+DNS-over-HTTPS queries — each skippable), but batches multiply that:
+respect `--max-urls`/`--concurrency`, lower them for fragile targets
+or shared hosting, and check that sitemap URLs are inside your
+authorized scope before scanning them. The queried domain name is
+sent to the DoH resolver (Cloudflare by default) unless `--no-dns`.
+
+## Accuracy, confidence and changelog
+
+Detection accuracy is measured, not asserted:
+[`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) reports
+precision/recall over 164 synthetic hand-labeled cases, lists the
+known-gap false negatives, and states plainly what synthetic numbers
+cannot prove. Every finding also carries a confidence level —
+`confirmed` (directly observed), `likely` (strong inference) or
+`needs-review` (heuristic or incomplete check) — with the reason and
+how to verify it, in JSON, HTML, SARIF and terminal output. Release
+history is in [`CHANGELOG.md`](CHANGELOG.md).
+
 ## What it checks
 
 - **Security headers, presence and value** — HSTS, CSP, X-Content-Type-Options,
@@ -33,7 +106,9 @@ and check the domain's SPF/DMARC/CAA DNS records.
 - **HSTS analysis** — missing/short/`0` `max-age`, missing
   `includeSubDomains`, and `preload` absent (info) or claimed without meeting
   the preload requirements.
-- **Cookies** — Secure, HttpOnly, SameSite attributes on every Set-Cookie header
+- **Cookies** — Secure, HttpOnly, SameSite attributes on every Set-Cookie
+  header, plus SameSite value grading (`SameSite=None` without Secure,
+  unrecognized values).
 - **CORS** — wildcard origins, the `null` origin, missing `Vary: Origin`, and
   reflected arbitrary origins: one extra GET carries a probe `Origin` header
   (`https://sentinelscope-probe.example`, never resolves) and a server that
@@ -82,7 +157,8 @@ and check the domain's SPF/DMARC/CAA DNS records.
   its average score; a scan with no score (every target errored) badges
   grey "no score", never a fake 0. `--badge-label` changes the left text.
 - **TOML config** — `--config sentinelscope.toml` supplies the common
-  options (`urls`, `fail_on`, `max_urls`, `concurrency`, `no_dns`,
+  options (`urls`, `fail_on`, `max_urls`, `concurrency`, `timeout`,
+  `max_body_bytes`, `no_dns`,
   report paths, `monitor`/`alert`, …); CLI flags override it.
   Validation is strict: unknown keys, wrong types and out-of-range
   values are errors, not silently ignored. `--i-am-authorized` cannot
@@ -113,7 +189,21 @@ and check the domain's SPF/DMARC/CAA DNS records.
   of 1 KiB+ sent uncompressed although gzip/deflate was advertised, or
   compressed without `Vary: Accept-Encoding`.
 
-Every finding includes a severity and a concrete remediation recommendation.
+Every finding includes a severity, a concrete remediation recommendation,
+and a **confidence level** — `confirmed` (directly observed in the
+response/record/certificate), `likely` (strong inference, e.g. a record
+absent from one resolver's answer, issuer == subject, an unrecognized
+header value browsers probably ignore) or `needs-review` (heuristic
+prompt or incomplete check, e.g. cache/compression notes, a failed DNS
+lookup) — with the reason for the level and how to verify the finding
+yourself. Confidence is assigned centrally by finding id
+(`sentinelscope/findings.py`); an unclassified finding type defaults to
+`needs-review` rather than claiming certainty. It appears in the JSON
+(`confidence`, `confidence_reason`, `verification`), HTML, SARIF
+(result properties) and terminal output. Pre-1.6.0 reports without
+these fields still load, render and diff (their findings normalize to
+`needs-review`); the JSON schema stays version 1 because the fields
+are additive.
 
 ## Usage
 
@@ -142,6 +232,8 @@ python -m sentinelscope https://example.com --i-am-authorized --badge badge.svg
 python -m sentinelscope --config sentinelscope.toml --i-am-authorized
 # Tune batch parallelism (default 4, cap 16, 1 = sequential):
 python -m sentinelscope https://example.com https://example.com/login --i-am-authorized --concurrency 2
+# Bound per-request time and page-body size (defaults 10s / 262144 bytes):
+python -m sentinelscope https://example.com --i-am-authorized --timeout 3 --max-body-bytes 65536
 # Skip the DNS checks, or use a different DNS-over-HTTPS resolver:
 python -m sentinelscope https://example.com --i-am-authorized --no-dns
 python -m sentinelscope https://example.com --i-am-authorized --doh-url https://dns.google/resolve
@@ -207,11 +299,70 @@ with strong security headers but no `Cache-Control` and no compression
 $ python -m sentinelscope http://127.0.0.1:8765/old --i-am-authorized --no-cors-probe
 Target http://127.0.0.1:8765/old  Score 72/100  Grade C  Findings 4
   Redirect 301: http://127.0.0.1:8765/old -> http://127.0.0.1:8765/login
-[LOW     ] Server banner disclosed - BaseHTTP/0.6 Python/3.12.3
-[INFO    ] No Cache-Control on an apparently sensitive response - Response sets a cookie or is on a login/account-like path, but sends no Cache-Control; shared caches and browsers fall back to heuristics.
-[INFO    ] Compressible response sent uncompressed - text/html body of 1362 bytes with no Content-Encoding, although the request advertised gzip/deflate.
-[CRITICAL] Site served over plain HTTP - http://127.0.0.1:8765/login
+[LOW     ] Server banner disclosed - BaseHTTP/0.6 Python/3.12.3 (confidence: confirmed)
+[INFO    ] No Cache-Control on an apparently sensitive response - Response sets a cookie or is on a login/account-like path, but sends no Cache-Control; shared caches and browsers fall back to heuristics. (confidence: needs-review)
+[INFO    ] Compressible response sent uncompressed - text/html body of 1362 bytes with no Content-Encoding, although the request advertised gzip/deflate. (confidence: needs-review)
+[CRITICAL] Site served over plain HTTP - http://127.0.0.1:8765/login (confidence: confirmed)
 ```
+
+## Resource limits
+
+Every network read is bounded by a timeout and a byte cap; nothing is
+fetched unbounded. Configurable limits (CLI flag / config key /
+default / hard cap):
+
+| Limit | Flag | Config key | Default | Hard cap |
+|---|---|---|---:|---:|
+| Per-request timeout | `--timeout` | `timeout` | 10 s | 60 s |
+| Main page body read | `--max-body-bytes` | `max_body_bytes` | 262144 | 16777216 (min 1024) |
+| URLs per batch | `--max-urls` | `max_urls` | 20 | 100 |
+| Parallel targets | `--concurrency` | `concurrency` | 4 | 16 |
+
+`--timeout` bounds each individual request: page fetch (per redirect
+hop), CORS probe, each exposed-file probe, TLS handshake and each
+DNS-over-HTTPS query. It is a per-request bound, not a whole-scan
+deadline: a batch of 100 URLs at concurrency 1 with a slow target can
+still take a long wall-clock time. Fixed caps that are deliberately
+not configurable: CORS-probe and exposed-file bodies 64 KiB (only
+headers / a content sniff are needed), sitemap download 2 MiB with
+gzip expansion capped at 16 MiB, DoH answers 256 KiB, redirect chains
+stop after 10 hops, a sitemap index is followed one level (at most 5
+children), HTML subresources examined 10000 per page and distinct
+HTML findings listed 200 per page (with an explicit truncation note).
+Response headers are bounded by the standard library's HTTP parser
+(64 KiB per header line, 100 headers); a response beyond that is a
+scan error for that target, not a crash. Decompressed bodies never
+expand past the applicable byte cap.
+
+## Architecture
+
+Standard library only, one package, pure checks separated from I/O so
+most grading is unit-testable offline:
+
+- `sentinelscope/scanner.py` — fetching (manual redirect following,
+  capped reads/decompression), header/CSP/HSTS/policy/cookie/CORS/
+  HTML/cache checks, redirect grading, exposed-file probes, sitemap
+  parsing, batch scanning, and the `scan()` orchestration.
+- `sentinelscope/dns_checks.py` — SPF/DMARC/CAA evaluation as pure
+  functions over record lists, plus the DNS-over-HTTPS client with an
+  injectable query callable for tests.
+- `sentinelscope/cert_analysis.py` — leaf-certificate analysis: a
+  small strict ASN.1 DER reader for SANs, issuer, validity, signature
+  algorithm and key strength, plus chain linkage when available.
+- `sentinelscope/findings.py` — the `Finding` type, severity/score
+  tables, and the central confidence classification.
+- `sentinelscope/report.py` — JSON, SARIF, interactive HTML and SVG
+  badge rendering. `report_diff.py` compares reports (finding
+  identity is `(id, detail)`); `monitor.py` is the baseline/alert
+  state machine on top of it; `config.py` validates the TOML config;
+  `cli.py` wires flags, precedence and exit codes.
+- `benchmarks/` — synthetic labeled cases and the scoring runner
+  (see [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md));
+  `tests/` — offline unit/integration tests using localhost servers
+  and mocked DNS.
+
+There is no plugin system, no database and no state between runs
+except the monitor baseline file you point it at.
 
 ## Limits (read before trusting a grade)
 
@@ -280,6 +431,20 @@ Target http://127.0.0.1:8765/old  Score 72/100  Grade C  Findings 4
 - **CSP/HSTS grading is heuristic.** It encodes common guidance (fallbacks,
   nonce mitigation, preload rules) but cannot judge whether a policy fits
   your application; a clean result is not proof of XSS safety.
+- **Confidence is a classification, not a probability.** `confirmed`
+  means the condition was directly observed on the fetched response;
+  it does not mean the finding is exploitable, and `needs-review`
+  findings are prompts, not defects. Levels are assigned per finding
+  type, not computed from evidence strength per instance.
+- **Benchmark numbers are synthetic.** Precision/recall in
+  `benchmarks/BENCHMARKS.md` are measured on author-labeled fabricated
+  cases, including deliberate known gaps; they are not a real-world
+  false-positive rate. Read its limits section before quoting them.
+- **Repeated headers follow HTTP rules, with two exceptions.**
+  Repeated fields are comma-joined; repeated CSP headers are graded
+  as separate policies (intersection), and a repeated HSTS header
+  follows RFC 6797 (first wins). A server/CDN that merges or strips
+  duplicates differently from the origin can still mislead the grade.
 - The score is a posture summary, not a vulnerability assessment.
 
 ## Roadmap
@@ -291,12 +456,13 @@ Target http://127.0.0.1:8765/old  Score 72/100  Grade C  Findings 4
 
 ## Tests
 
-71 tests, standard library only; they run offline (several use temporary
+99 tests, standard library only; they run offline (several use temporary
 localhost servers, DNS is fully mocked, certificate parsing is tested
 against locally generated fixture certificates):
 
 ```bash
 python -m pytest tests -q
+python benchmarks/run_benchmarks.py   # synthetic accuracy benchmark
 ```
 
 ## Author
